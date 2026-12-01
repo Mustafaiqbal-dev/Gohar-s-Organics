@@ -1,24 +1,94 @@
+import 'dotenv/config';
 import express from 'express';
 import path from 'path';
+import fs from 'fs';
+import crypto from 'crypto';
 import cors from 'cors';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { createServer as createViteServer } from 'vite';
 import { DBService } from './src/db/dbService';
 import { EmailService } from './src/utils/emailService';
-import { Product, Order } from './src/types';
-
-// Initialize env variables
-import dotenv from 'dotenv';
-dotenv.config();
+import { computePriceBreakdown } from './src/utils/coupons';
+import { Product, Order, CartItem } from './src/types';
 
 const app = express();
-const PORT = 3000;
-const JWT_SECRET = process.env.JWT_SECRET || 'gohars_organics_secure_jwt_secret_key_2026';
+const PORT = Number(process.env.PORT) || 3000;
+const DEFAULT_ORIGIN = 'http://localhost:3000';
 
-// Enable JSON bodies & CORS
-app.use(express.json());
+// ---------------------------------------------------------
+// JWT SECRET RESOLUTION
+// ---------------------------------------------------------
+function resolveJwtSecret(): string {
+  const fromEnv = process.env.JWT_SECRET;
+  if (fromEnv && fromEnv.trim().length >= 16) {
+    return fromEnv.trim();
+  }
+
+  if (fromEnv) {
+    console.warn('[Auth] JWT_SECRET is too short (<16 chars). Generating a stronger persisted secret instead.');
+  } else {
+    console.warn('[Auth] JWT_SECRET is not set. Generating a persisted secret in data/.jwt_secret.');
+  }
+
+  const secretPath = path.join(process.cwd(), 'data', '.jwt_secret');
+  try {
+    if (fs.existsSync(secretPath)) {
+      return fs.readFileSync(secretPath, 'utf-8').trim();
+    }
+    const generated = crypto.randomBytes(48).toString('hex');
+    fs.mkdirSync(path.dirname(secretPath), { recursive: true });
+    fs.writeFileSync(secretPath, generated, { encoding: 'utf-8', mode: 0o600 });
+    return generated;
+  } catch (err) {
+    console.error('[Auth] Could not persist generated JWT secret; using an in-memory secret for this process only.', err);
+    return crypto.randomBytes(48).toString('hex');
+  }
+}
+
+const JWT_SECRET = resolveJwtSecret();
+
+// ---------------------------------------------------------
+// BASIC MIDDLEWARE
+// ---------------------------------------------------------
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '1mb' }));
 app.use(cors());
+
+// Minimal security headers (no framing rules: the app is previewed inside an iframe in dev)
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  next();
+});
+
+// Simple in-memory rate limiter (single-process; good enough without extra deps)
+const rateLimitBuckets = new Map<string, { count: number; resetAt: number }>();
+function rateLimit(windowMs: number, max: number) {
+  return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    const now = Date.now();
+    const key = `${req.ip}`;
+    const bucket = rateLimitBuckets.get(key);
+
+    if (!bucket || bucket.resetAt < now) {
+      rateLimitBuckets.set(key, { count: 1, resetAt: now + windowMs });
+      next();
+      return;
+    }
+
+    bucket.count += 1;
+    if (bucket.count > max) {
+      res.setHeader('Retry-After', String(Math.ceil((bucket.resetAt - now) / 1000)));
+      res.status(429).json({ error: 'Too many attempts. Please wait a few minutes and try again.' });
+      return;
+    }
+    next();
+  };
+}
+const authLimiter = rateLimit(10 * 60 * 1000, 20);
+const signupLimiter = rateLimit(60 * 60 * 1000, 10);
 
 // ---------------------------------------------------------
 // AUTHENTICATION MIDDLEWARES
@@ -32,7 +102,6 @@ export interface AuthenticatedRequest extends express.Request {
   };
 }
 
-// Check if request is authenticated
 const authenticateToken = (req: AuthenticatedRequest, res: express.Response, next: express.NextFunction) => {
   const authHeader = req.headers['authorization'];
   const token = authHeader && authHeader.split(' ')[1];
@@ -44,7 +113,7 @@ const authenticateToken = (req: AuthenticatedRequest, res: express.Response, nex
 
   jwt.verify(token, JWT_SECRET, (err: any, user: any) => {
     if (err) {
-      res.status(403).json({ error: 'Invalid or expired access token.' });
+      res.status(401).json({ error: 'Invalid or expired access token.' });
       return;
     }
     req.user = user;
@@ -52,7 +121,6 @@ const authenticateToken = (req: AuthenticatedRequest, res: express.Response, nex
   });
 };
 
-// Check if request is authenticated as Admin
 const requireAdmin = (req: AuthenticatedRequest, res: express.Response, next: express.NextFunction) => {
   authenticateToken(req, res, () => {
     if (req.user && req.user.role === 'admin') {
@@ -63,22 +131,93 @@ const requireAdmin = (req: AuthenticatedRequest, res: express.Response, next: ex
   });
 };
 
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+// ---------------------------------------------------------
+// OAUTH HELPERS
+// ---------------------------------------------------------
+const oauthStates = new Map<string, { origin: string; expiresAt: number }>();
+const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
+
+function pruneOAuthStates() {
+  const now = Date.now();
+  for (const [key, value] of oauthStates) {
+    if (value.expiresAt < now) oauthStates.delete(key);
+  }
+}
+
+function isAllowedOrigin(value: string): boolean {
+  try {
+    const url = new URL(value);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+
+    const isLocal = url.hostname === 'localhost' || url.hostname === '127.0.0.1';
+    if (isLocal) return true;
+
+    const appUrl = process.env.APP_URL;
+    if (!appUrl) return false;
+
+    try {
+      return url.origin === new URL(appUrl).origin;
+    } catch {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+}
+
+function escapeHtml(value: unknown): string {
+  return String(value ?? '').replace(/[&<>"']/g, (char) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;'
+  }[char] as string));
+}
+
+function sendOAuthPage(res: express.Response, origin: string, payload: Record<string, unknown>, message: string) {
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.send(`<!doctype html>
+<html>
+  <body>
+    <script>
+      const payload = ${JSON.stringify(payload)};
+      const targetOrigin = ${JSON.stringify(origin)};
+      if (window.opener) {
+        try { window.opener.postMessage(payload, targetOrigin); } catch (e) {}
+        window.close();
+      } else {
+        window.location.href = targetOrigin;
+      }
+    </script>
+    <p>${escapeHtml(message)}</p>
+  </body>
+</html>`);
+}
+
 // ---------------------------------------------------------
 // API ENDPOINTS
 // ---------------------------------------------------------
 
 // 1. AUTHENTICATION ENDPOINTS
-// Sign up
-app.post('/api/auth/signup', async (req, res) => {
+// Sign up (customers only — admin accounts are provisioned by the store owner)
+app.post('/api/auth/signup', signupLimiter, async (req, res) => {
   try {
-    const { name, email, password, role, phone, address, city } = req.body;
+    const { name, email, password, phone, address, city } = req.body || {};
 
     if (!name || !email || !password) {
       res.status(400).json({ error: 'Name, email and password are required fields.' });
       return;
     }
 
-    if (password.length < 6) {
+    if (!EMAIL_PATTERN.test(String(email).trim())) {
+      res.status(400).json({ error: 'Please provide a valid email address.' });
+      return;
+    }
+
+    if (String(password).length < 6) {
       res.status(400).json({ error: 'Password must be at least 6 characters long.' });
       return;
     }
@@ -89,17 +228,13 @@ app.post('/api/auth/signup', async (req, res) => {
       return;
     }
 
-    const salt = await bcrypt.genSalt(10);
-    const passwordHash = await bcrypt.hash(password, salt);
-    
-    // Assign role (allow passing customer or admin, default to customer)
-    const assignedRole = (role === 'admin' || role === 'customer') ? role : 'customer';
+    const passwordHash = await bcrypt.hash(String(password), 10);
 
     const user = await DBService.createUser({
-      name,
+      name: String(name).trim(),
       email,
       passwordHash,
-      role: assignedRole,
+      role: 'customer',
       phone: phone || '',
       address: address || '',
       city: city || ''
@@ -130,9 +265,9 @@ app.post('/api/auth/signup', async (req, res) => {
 });
 
 // Login
-app.post('/api/auth/login', async (req, res) => {
+app.post('/api/auth/login', authLimiter, async (req, res) => {
   try {
-    const { email, password } = req.body;
+    const { email, password, expectedRole } = req.body || {};
 
     if (!email || !password) {
       res.status(400).json({ error: 'Email and password are required.' });
@@ -145,9 +280,19 @@ app.post('/api/auth/login', async (req, res) => {
       return;
     }
 
-    const isMatch = await bcrypt.compare(password, user.passwordHash);
+    const isMatch = await bcrypt.compare(String(password), user.passwordHash);
     if (!isMatch) {
       res.status(401).json({ error: 'Invalid email or password.' });
+      return;
+    }
+
+    if (expectedRole === 'admin' && user.role !== 'admin') {
+      res.status(403).json({ error: 'This is not an administrator account. Please use the Customer login.' });
+      return;
+    }
+
+    if (expectedRole === 'customer' && user.role !== 'customer') {
+      res.status(403).json({ error: 'This is an administrator account. Please use the Admin / Seller login.' });
       return;
     }
 
@@ -175,29 +320,35 @@ app.post('/api/auth/login', async (req, res) => {
   }
 });
 
-// Google OAuth Authorization URL Builder
-app.get('/api/auth/google/url', (req, res) => {
+// Google OAuth Authorization URL Builder (customers only)
+app.get('/api/auth/google/url', authLimiter, (req, res) => {
   try {
-    const origin = req.query.origin as string || process.env.APP_URL || 'http://localhost:3000';
-    const redirectUri = `${origin}/auth/callback/google`;
-    const clientId = process.env.GOOGLE_CLIENT_ID;
+    const requestedOrigin = String(req.query.origin || process.env.APP_URL || DEFAULT_ORIGIN);
+    if (!isAllowedOrigin(requestedOrigin)) {
+      res.status(400).json({ error: 'This origin is not allowed to start Google sign-in.' });
+      return;
+    }
 
+    const clientId = process.env.GOOGLE_CLIENT_ID;
     if (!clientId) {
       res.status(400).json({ error: 'Google Client ID is not configured on the server. Please check environment variables.' });
       return;
     }
 
+    pruneOAuthStates();
+    const state = crypto.randomBytes(24).toString('hex');
+    oauthStates.set(state, { origin: requestedOrigin, expiresAt: Date.now() + OAUTH_STATE_TTL_MS });
+
     const params = new URLSearchParams({
       client_id: clientId,
-      redirect_uri: redirectUri,
+      redirect_uri: `${requestedOrigin}/auth/callback/google`,
       response_type: 'code',
       scope: 'openid email profile',
-      state: origin,
+      state,
       prompt: 'select_account'
     });
 
-    const authUrl = `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
-    res.json({ url: authUrl });
+    res.json({ url: `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}` });
   } catch (err: any) {
     res.status(500).json({ error: 'Failed to construct Google authorization URL.' });
   }
@@ -205,52 +356,47 @@ app.get('/api/auth/google/url', (req, res) => {
 
 // Google OAuth Callback Handler
 app.get(['/auth/callback/google', '/auth/callback/google/'], async (req, res) => {
-  const { code, state } = req.query;
-  const origin = (state as string) || process.env.APP_URL || 'http://localhost:3000';
-  const redirectUri = `${origin}/auth/callback/google`;
+  const fallbackOrigin = isAllowedOrigin(process.env.APP_URL || '') ? (process.env.APP_URL as string) : DEFAULT_ORIGIN;
+  const rawState = req.query.state;
+  const record = typeof rawState === 'string' ? oauthStates.get(rawState) : undefined;
+
+  if (!record || record.expiresAt < Date.now()) {
+    sendOAuthPage(
+      res,
+      fallbackOrigin,
+      { type: 'OAUTH_AUTH_FAILURE', error: 'Invalid or expired sign-in state. Please try again.' },
+      'Authentication failed: the sign-in session expired. This window should close automatically.'
+    );
+    return;
+  }
+
+  oauthStates.delete(rawState as string);
+  const origin = record.origin;
+  const { code } = req.query;
   const clientId = process.env.GOOGLE_CLIENT_ID;
   const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
 
   if (!code) {
-    res.send(`
-      <html>
-        <body>
-          <script>
-            if (window.opener) {
-              window.opener.postMessage({ type: 'OAUTH_AUTH_FAILURE', error: 'No authorization code received from Google.' }, '*');
-              window.close();
-            } else {
-              window.location.href = '/';
-            }
-          </script>
-          <p>Authentication failed: No authorization code received. This window should close automatically.</p>
-        </body>
-      </html>
-    `);
+    sendOAuthPage(
+      res,
+      origin,
+      { type: 'OAUTH_AUTH_FAILURE', error: 'No authorization code received from Google.' },
+      'Authentication failed: no authorization code received. This window should close automatically.'
+    );
     return;
   }
 
   if (!clientId || !clientSecret) {
-    res.send(`
-      <html>
-        <body>
-          <script>
-            if (window.opener) {
-              window.opener.postMessage({ type: 'OAUTH_AUTH_FAILURE', error: 'Google OAuth credentials are not fully configured on the server. Please add GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET.' }, '*');
-              window.close();
-            } else {
-              window.location.href = '/';
-            }
-          </script>
-          <p>Authentication failed: Google OAuth credentials are missing. This window should close automatically.</p>
-        </body>
-      </html>
-    `);
+    sendOAuthPage(
+      res,
+      origin,
+      { type: 'OAUTH_AUTH_FAILURE', error: 'Google OAuth credentials are not fully configured on the server.' },
+      'Authentication failed: Google OAuth credentials are missing. This window should close automatically.'
+    );
     return;
   }
 
   try {
-    // 1. Exchange authorization code for tokens
     const tokenResponse = await fetch('https://oauth2.googleapis.com/token', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -258,7 +404,7 @@ app.get(['/auth/callback/google', '/auth/callback/google/'], async (req, res) =>
         code: code as string,
         client_id: clientId,
         client_secret: clientSecret,
-        redirect_uri: redirectUri,
+        redirect_uri: `${origin}/auth/callback/google`,
         grant_type: 'authorization_code'
       })
     });
@@ -271,7 +417,6 @@ app.get(['/auth/callback/google', '/auth/callback/google/'], async (req, res) =>
     const tokenData: any = await tokenResponse.json();
     const { access_token } = tokenData;
 
-    // 2. Retrieve user profile info from Google
     const userResponse = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
       headers: { 'Authorization': `Bearer ${access_token}` }
     });
@@ -281,18 +426,16 @@ app.get(['/auth/callback/google', '/auth/callback/google/'], async (req, res) =>
     }
 
     const googleUser: any = await userResponse.json();
-    const email = googleUser.email ? googleUser.email.toLowerCase().trim() : '';
+    const email = googleUser.email ? String(googleUser.email).toLowerCase().trim() : '';
     const name = googleUser.name || 'Google User';
 
     if (!email) {
       throw new Error('Google did not return an email address.');
     }
 
-    // 3. Find or create user
     let user = await DBService.findUserByEmail(email);
     if (!user) {
-      // Auto-register as customer (buyer) since request specifies "for customers only"
-      const placeholderPasswordHash = 'oauth_google_' + Math.random().toString(36).substring(2, 15);
+      const placeholderPasswordHash = await bcrypt.hash(crypto.randomBytes(24).toString('hex'), 10);
       user = await DBService.createUser({
         name,
         email,
@@ -303,11 +446,9 @@ app.get(['/auth/callback/google', '/auth/callback/google/'], async (req, res) =>
         city: ''
       });
     } else if (user.role !== 'customer') {
-      // Reject Google login for Admins (customers only rule requested by user)
-      throw new Error('This account is registered as an Administrator. Please log in using email and password instead.');
+      throw new Error('This account is registered as an Administrator. Please log in using the Admin / Seller login.');
     }
 
-    // 4. Generate JWT token
     const token = jwt.sign(
       { userId: user._id || user.id, role: user.role, email: user.email },
       JWT_SECRET,
@@ -324,43 +465,15 @@ app.get(['/auth/callback/google', '/auth/callback/google/'], async (req, res) =>
       city: user.city || ''
     };
 
-    // 5. Send success message to parent window and close popup
-    res.send(`
-      <html>
-        <body>
-          <script>
-            if (window.opener) {
-              window.opener.postMessage({ 
-                type: 'OAUTH_AUTH_SUCCESS', 
-                token: ${JSON.stringify(token)},
-                user: ${JSON.stringify(userObj)}
-              }, '*');
-              window.close();
-            } else {
-              window.location.href = '/';
-            }
-          </script>
-          <p>Authentication successful! This window should close automatically.</p>
-        </body>
-      </html>
-    `);
+    sendOAuthPage(res, origin, { type: 'OAUTH_AUTH_SUCCESS', token, user: userObj }, 'Authentication successful! This window should close automatically.');
   } catch (err: any) {
     console.error('Google OAuth Error:', err);
-    res.send(`
-      <html>
-        <body>
-          <script>
-            if (window.opener) {
-              window.opener.postMessage({ type: 'OAUTH_AUTH_FAILURE', error: ${JSON.stringify(err.message || 'An error occurred during Google authentication.')} }, '*');
-              window.close();
-            } else {
-              window.location.href = '/';
-            }
-          </script>
-          <p>Authentication failed: ${err.message || 'An error occurred.'} This window should close automatically.</p>
-        </body>
-      </html>
-    `);
+    sendOAuthPage(
+      res,
+      origin,
+      { type: 'OAUTH_AUTH_FAILURE', error: err.message || 'An error occurred during Google authentication.' },
+      `Authentication failed: ${err.message || 'An error occurred.'} This window should close automatically.`
+    );
   }
 });
 
@@ -391,9 +504,7 @@ app.get('/api/auth/me', authenticateToken, async (req: AuthenticatedRequest, res
   }
 });
 
-
 // 2. PRODUCTS ENDPOINTS
-// Retrieve all products
 app.get('/api/products', async (req, res) => {
   try {
     const products = await DBService.getProducts();
@@ -406,9 +517,12 @@ app.get('/api/products', async (req, res) => {
 // Add a product (Admin only)
 app.post('/api/products', requireAdmin, async (req, res) => {
   try {
-    const productData: Product = req.body;
-    if (!productData.id || !productData.name || !productData.price || !productData.description) {
-      res.status(400).json({ error: 'Product ID, Name, Price, and Description are required.' });
+    const productData: Product = req.body || {};
+    const price = Number(productData.price);
+    const stock = Number(productData.stock ?? 0);
+
+    if (!productData.id || !productData.name || !productData.description || !Number.isFinite(price) || price <= 0) {
+      res.status(400).json({ error: 'Product ID, Name, a positive Price, and Description are required.' });
       return;
     }
 
@@ -418,7 +532,12 @@ app.post('/api/products', requireAdmin, async (req, res) => {
       return;
     }
 
-    const savedProduct = await DBService.createProduct(productData);
+    const savedProduct = await DBService.createProduct({
+      ...productData,
+      id: String(productData.id).trim().toLowerCase(),
+      price,
+      stock: Number.isFinite(stock) ? Math.max(0, Math.floor(stock)) : 0
+    });
     res.status(201).json(savedProduct);
   } catch (err) {
     res.status(500).json({ error: 'An error occurred saving the product.' });
@@ -429,7 +548,25 @@ app.post('/api/products', requireAdmin, async (req, res) => {
 app.put('/api/products/:id', requireAdmin, async (req, res) => {
   try {
     const { id } = req.params;
-    const updateData: Partial<Product> = req.body;
+    const updateData: Partial<Product> = req.body || {};
+
+    if (updateData.price !== undefined) {
+      const price = Number(updateData.price);
+      if (!Number.isFinite(price) || price <= 0) {
+        res.status(400).json({ error: 'Price must be a positive number.' });
+        return;
+      }
+      updateData.price = price;
+    }
+
+    if (updateData.stock !== undefined) {
+      const stock = Number(updateData.stock);
+      if (!Number.isFinite(stock) || stock < 0) {
+        res.status(400).json({ error: 'Stock must be zero or greater.' });
+        return;
+      }
+      updateData.stock = Math.floor(stock);
+    }
 
     const updated = await DBService.updateProduct(id, updateData);
     if (!updated) {
@@ -458,20 +595,55 @@ app.delete('/api/products/:id', requireAdmin, async (req, res) => {
   }
 });
 
-
 // 3. ORDERS ENDPOINTS
-// Create a new order (Allows Guests + Logged-in users)
+// Create a new order (guests + logged-in users). Prices, totals and stock are computed server-side.
 app.post('/api/orders', async (req: AuthenticatedRequest, res) => {
   try {
-    const orderData: Order = req.body;
+    const { name, email, phone, address, city, items, discountCode } = req.body || {};
 
-    if (!orderData.id || !orderData.name || !orderData.phone || !orderData.address || !orderData.city || !orderData.items || orderData.items.length === 0) {
+    if (!name || !phone || !address || !city || !Array.isArray(items) || items.length === 0) {
       res.status(400).json({ error: 'Complete order information (Recipient, Phone, Address, City, Items) is required.' });
       return;
     }
 
-    // Try to associate logged-in user if token exists in headers
-    let loggedUserId: string | undefined = undefined;
+    if (items.length > 50) {
+      res.status(400).json({ error: 'Too many distinct items in one order.' });
+      return;
+    }
+
+    if (email && !EMAIL_PATTERN.test(String(email).trim())) {
+      res.status(400).json({ error: 'Please provide a valid email address.' });
+      return;
+    }
+
+    // Rebuild the cart from trusted catalog data; never trust client prices or totals.
+    const normalizedItems: CartItem[] = [];
+    for (const rawItem of items) {
+      const productId = rawItem?.product?.id ?? rawItem?.id;
+      const quantity = Math.floor(Number(rawItem?.quantity));
+
+      if (!productId || !Number.isFinite(quantity) || quantity < 1 || quantity > 100) {
+        res.status(400).json({ error: 'Each order item needs a valid product and quantity.' });
+        return;
+      }
+
+      const product = await DBService.getProductById(String(productId));
+      if (!product) {
+        res.status(400).json({ error: `Product "${productId}" is no longer available.` });
+        return;
+      }
+
+      if (product.stock < quantity) {
+        res.status(409).json({ error: `Only ${product.stock} unit(s) of ${product.name} are in stock.` });
+        return;
+      }
+
+      normalizedItems.push({ product, quantity });
+    }
+
+    const breakdown = computePriceBreakdown(normalizedItems, typeof discountCode === 'string' ? discountCode : '');
+
+    let loggedUserId: string | undefined;
     const authHeader = req.headers['authorization'];
     const token = authHeader && authHeader.split(' ')[1];
     if (token) {
@@ -479,17 +651,55 @@ app.post('/api/orders', async (req: AuthenticatedRequest, res) => {
         const decoded: any = jwt.verify(token, JWT_SECRET);
         loggedUserId = decoded.userId;
       } catch (e) {
-        // Safe to ignore, fallback to guest order
+        // Invalid token: treat as guest order rather than failing checkout.
       }
     }
 
-    const createdOrder = await DBService.createOrder(orderData, loggedUserId);
+    // Reserve stock. Roll back any reservation if a later item cannot be fulfilled.
+    const reserved: { id: string; quantity: number }[] = [];
+    for (const item of normalizedItems) {
+      const ok = await DBService.adjustStock(item.product.id, -item.quantity);
+      if (!ok) {
+        for (const reservation of reserved) {
+          await DBService.adjustStock(reservation.id, reservation.quantity);
+        }
+        res.status(409).json({ error: `${item.product.name} just sold out. Please refresh your cart.` });
+        return;
+      }
+      reserved.push({ id: item.product.id, quantity: item.quantity });
+    }
 
-    // Trigger emails in background (async, robust failure protection)
-    Promise.all([
-      EmailService.sendOrderConfirmation(createdOrder),
-      EmailService.sendOrderNotificationToBusiness(createdOrder)
-    ]).catch(err => {
+    const orderData: Order = {
+      id: await DBService.generateOrderId(),
+      name: String(name).trim(),
+      email: email ? String(email).trim() : '',
+      phone: String(phone).trim(),
+      address: String(address).trim(),
+      city: String(city).trim(),
+      items: normalizedItems,
+      total: breakdown.total,
+      date: new Date().toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' }),
+      paymentMethod: 'cod',
+      status: 'pending',
+      discountCode: breakdown.discountCode || undefined
+    };
+
+    let createdOrder: Order;
+    try {
+      createdOrder = await DBService.createOrder(orderData, loggedUserId);
+    } catch (err) {
+      // Restore stock if the order could not be persisted.
+      for (const reservation of reserved) {
+        await DBService.adjustStock(reservation.id, reservation.quantity);
+      }
+      throw err;
+    }
+
+    const emailTasks: Promise<unknown>[] = [EmailService.sendOrderNotificationToBusiness(createdOrder)];
+    if (createdOrder.email) {
+      emailTasks.push(EmailService.sendOrderConfirmation(createdOrder));
+    }
+    Promise.all(emailTasks).catch(err => {
       console.error('[Background Email Dispatch] Failed:', err);
     });
 
@@ -528,7 +738,7 @@ app.get('/api/orders', requireAdmin, async (req, res) => {
 app.put('/api/orders/:id/status', requireAdmin, async (req, res) => {
   try {
     const { id } = req.params;
-    const { status } = req.body;
+    const { status } = req.body || {};
 
     if (!status || !['pending', 'processing', 'shipped', 'delivered'].includes(status)) {
       res.status(400).json({ error: 'A valid order status is required.' });
@@ -547,7 +757,7 @@ app.put('/api/orders/:id/status', requireAdmin, async (req, res) => {
   }
 });
 
-// Track order by Reference ID (Unprotected)
+// Track order by Reference ID (public)
 app.get('/api/orders/track/:id', async (req, res) => {
   try {
     const { id } = req.params;
@@ -569,16 +779,18 @@ app.get('/api/orders/track/:id', async (req, res) => {
   }
 });
 
+// Unknown API routes must return JSON, not the SPA shell.
+app.use('/api', (req, res) => {
+  res.status(404).json({ error: 'API endpoint not found.' });
+});
 
 // ---------------------------------------------------------
 // SERVER INITIALIZATION & VITE MIDDLEWARE SETUP
 // ---------------------------------------------------------
 
 async function startServer() {
-  // Initialize Database
   await DBService.init();
 
-  // Vite development middleware or static file fallback
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -592,6 +804,16 @@ async function startServer() {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
+
+  // JSON error handler (including malformed JSON bodies)
+  app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (err && err.type === 'entity.parse.failed') {
+      res.status(400).json({ error: 'Invalid JSON body.' });
+      return;
+    }
+    console.error('[Server] Unhandled error:', err);
+    res.status(500).json({ error: 'Unexpected server error.' });
+  });
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`[Server] Success! Gohar's Organics Full-Stack running on http://localhost:${PORT}`);

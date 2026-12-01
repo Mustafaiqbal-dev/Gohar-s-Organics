@@ -1,12 +1,13 @@
 import React, { useState } from 'react';
-import { Instagram, Facebook, ArrowRight, Heart, Shield, HelpCircle, Mail, MapPin, Truck, HelpCircle as HelpIcon } from 'lucide-react';
+import { Instagram, Facebook, ArrowRight, Heart, Shield, Mail, MapPin, Truck, Lock } from 'lucide-react';
 
 interface FooterProps {
   setActiveTab: (tab: string) => void;
   onSubscribe: (email: string) => void;
+  onStaffLogin: () => void;
 }
 
-export default function Footer({ setActiveTab, onSubscribe }: FooterProps) {
+export default function Footer({ setActiveTab, onSubscribe, onStaffLogin }: FooterProps) {
   const [email, setEmail] = useState('');
   const [isSubscribed, setIsSubscribed] = useState(false);
 
@@ -201,6 +202,16 @@ export default function Footer({ setActiveTab, onSubscribe }: FooterProps) {
           <span>•</span>
           <button onClick={() => setActiveTab('contact')} className="hover:text-[#FAF8F5] transition-colors">
             Shipping & COD FAQ
+          </button>
+          <span>•</span>
+          <button
+            id="staff-login-btn"
+            onClick={onStaffLogin}
+            className="hover:text-[#FFE6A3] transition-colors flex items-center gap-1"
+            title="Administrator / Seller login"
+          >
+            <Lock className="w-3 h-3" />
+            Staff Login
           </button>
         </div>
       </div>

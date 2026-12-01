@@ -19,12 +19,14 @@ export default function QuickViewModal({
 }: QuickViewModalProps) {
   const [quantity, setQuantity] = useState(1);
   const [addedMessage, setAddedMessage] = useState(false);
+  const isOutOfStock = product.stock <= 0;
 
   const discountPercent = product.originalPrice
     ? Math.round(((product.originalPrice - product.price) / product.originalPrice) * 100)
     : 0;
 
   const handleAddToCart = () => {
+    if (isOutOfStock) return;
     onAddToCart(product, quantity);
     setAddedMessage(true);
     setTimeout(() => {
@@ -195,7 +197,8 @@ export default function QuickViewModal({
                 </span>
                 <button
                   onClick={() => setQuantity(Math.min(product.stock, quantity + 1))}
-                  className="px-3 py-2 text-neutral-500 hover:bg-neutral-50 font-bold text-sm transition-colors cursor-pointer"
+                  disabled={quantity >= product.stock}
+                  className="px-3 py-2 text-neutral-500 hover:bg-neutral-50 disabled:text-neutral-300 disabled:cursor-not-allowed font-bold text-sm transition-colors cursor-pointer"
                   title="Increase"
                 >
                   +
@@ -206,10 +209,15 @@ export default function QuickViewModal({
               <button
                 id="modal-add-to-cart-btn"
                 onClick={handleAddToCart}
-                className="flex-1 bg-[#788F76] text-[#FAF8F5] hover:bg-[#5E725C] font-semibold py-3 px-6 rounded-lg flex items-center justify-center gap-2 transition-all duration-300 shadow-md hover:shadow-lg hover:scale-[1.01] cursor-pointer"
+                disabled={isOutOfStock}
+                className={`flex-1 font-semibold py-3 px-6 rounded-lg flex items-center justify-center gap-2 transition-all duration-300 shadow-md ${
+                  isOutOfStock
+                    ? 'bg-neutral-200 text-neutral-500 cursor-not-allowed'
+                    : 'bg-[#788F76] text-[#FAF8F5] hover:bg-[#5E725C] hover:shadow-lg hover:scale-[1.01] cursor-pointer'
+                }`}
               >
                 <ShoppingBag className="w-4 h-4" />
-                Add to Cart • ₨ {(product.price * quantity).toLocaleString()}
+                {isOutOfStock ? 'Currently Sold Out' : `Add to Cart • ₨ ${(product.price * quantity).toLocaleString()}`}
               </button>
 
               {/* Favorite Toggle Button */}

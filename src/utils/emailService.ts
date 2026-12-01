@@ -1,38 +1,54 @@
 import nodemailer from 'nodemailer';
 import { Order } from '../types';
 
-// Read configurations from environment variables
-const SMTP_HOST = process.env.SMTP_HOST || '';
-const SMTP_PORT = parseInt(process.env.SMTP_PORT || '587', 10);
-const SMTP_USER = process.env.SMTP_USER || '';
-const SMTP_PASS = process.env.SMTP_PASS || '';
-const BUSINESS_EMAIL = process.env.BUSINESS_EMAIL || 'orders@goharsorganics.com';
+// Config is read at send time so dotenv has already populated process.env.
+function getConfig() {
+  return {
+    host: process.env.SMTP_HOST || '',
+    port: parseInt(process.env.SMTP_PORT || '587', 10),
+    user: process.env.SMTP_USER || '',
+    pass: process.env.SMTP_PASS || '',
+    businessEmail: process.env.BUSINESS_EMAIL || 'orders@goharsorganics.com'
+  };
+}
+
+function escapeHtml(value: unknown): string {
+  return String(value ?? '').replace(/[&<>"']/g, (char) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;'
+  }[char] as string));
+}
+
+// Prevent header injection in the Subject line.
+function safeSubjectPart(value: unknown): string {
+  return String(value ?? '').replace(/[\r\n]+/g, ' ').trim();
+}
 
 export class EmailService {
   private static getTransporter() {
-    if (SMTP_HOST && SMTP_USER && SMTP_PASS) {
+    const { host, port, user, pass } = getConfig();
+    if (host && user && pass) {
       return nodemailer.createTransport({
-        host: SMTP_HOST,
-        port: SMTP_PORT,
-        secure: SMTP_PORT === 465, // True for 465, false for others
-        auth: {
-          user: SMTP_USER,
-          pass: SMTP_PASS,
-        },
+        host,
+        port,
+        secure: port === 465, // True for 465, false for others
+        auth: { user, pass },
       });
     }
     return null;
   }
 
-  // Format cart items as elegant HTML table row items
   private static formatItemsHTML(order: Order): string {
     return order.items.map(item => `
       <tr style="border-bottom: 1px solid #EAEAEA;">
         <td style="padding: 12px 8px; text-align: left; font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; font-size: 14px; color: #333333;">
-          ${item.product.name}
+          ${escapeHtml(item.product.name)}
         </td>
         <td style="padding: 12px 8px; text-align: center; font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; font-size: 14px; color: #333333;">
-          ${item.quantity}
+          ${escapeHtml(item.quantity)}
         </td>
         <td style="padding: 12px 8px; text-align: right; font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; font-size: 14px; color: #333333; font-weight: bold;">
           ₨ ${(item.product.price * item.quantity).toLocaleString()}
@@ -41,15 +57,20 @@ export class EmailService {
     `).join('');
   }
 
-  // Send Order Confirmation to the customer
   static async sendOrderConfirmation(order: Order): Promise<boolean> {
     const transport = this.getTransporter();
     const itemsHTML = this.formatItemsHTML(order);
+    const name = escapeHtml(order.name);
+    const orderId = escapeHtml(order.id);
+    const orderDate = escapeHtml(order.date);
+    const phone = escapeHtml(order.phone);
+    const address = escapeHtml(order.address);
+    const city = escapeHtml(order.city);
 
     const emailHTML = `
       <div style="background-color: #FAF8F5; padding: 40px 15px; font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif;">
         <div style="max-width: 600px; margin: 0 auto; background-color: #FFFFFF; border-radius: 16px; overflow: hidden; box-shadow: 0 4px 12px rgba(0,0,0,0.05); border: 1px solid #EAEAEA;">
-          
+
           <!-- Header Banner -->
           <div style="background-color: #788F76; padding: 32px 24px; text-align: center; color: #FAF8F5;">
             <h1 style="margin: 0; font-size: 24px; font-weight: bold; letter-spacing: 1px; text-transform: uppercase;">Gohar's Organics</h1>
@@ -60,7 +81,7 @@ export class EmailService {
           <div style="padding: 32px 24px;">
             <h2 style="margin-top: 0; color: #2D332D; font-size: 18px; font-weight: bold; border-bottom: 2px solid #788F76; padding-bottom: 10px;">ORDER CONFIRMED!</h2>
             <p style="color: #666666; font-size: 14px; line-height: 1.6;">
-              Dear <strong>${order.name}</strong>,
+              Dear <strong>${name}</strong>,
             </p>
             <p style="color: #666666; font-size: 14px; line-height: 1.6;">
               We have successfully received your order at Gohar's Organics Karachi Studio! Our artisans are hand-packing your fresh botanical items with absolute love. Below is your shipment breakdown and Order Reference ID.
@@ -70,11 +91,11 @@ export class EmailService {
             <table style="width: 100%; background-color: #FAF8F5; border-radius: 8px; padding: 16px; margin: 24px 0; border: 1px solid #F0ECE6; font-size: 13px;">
               <tr>
                 <td style="color: #888888; font-weight: bold; padding-bottom: 6px;">Order Reference ID:</td>
-                <td style="color: #2D332D; font-weight: bold; padding-bottom: 6px; text-align: right; font-family: monospace; font-size: 14px;">${order.id}</td>
+                <td style="color: #2D332D; font-weight: bold; padding-bottom: 6px; text-align: right; font-family: monospace; font-size: 14px;">${orderId}</td>
               </tr>
               <tr>
                 <td style="color: #888888; font-weight: bold;">Placed Date:</td>
-                <td style="color: #2D332D; text-align: right;">${order.date}</td>
+                <td style="color: #2D332D; text-align: right;">${orderDate}</td>
               </tr>
               <tr>
                 <td style="color: #888888; font-weight: bold; padding-top: 6px;">Payment Method:</td>
@@ -85,9 +106,9 @@ export class EmailService {
             <!-- Shipping Information -->
             <h3 style="color: #2D332D; font-size: 14px; font-weight: bold; margin-bottom: 12px; text-transform: uppercase; font-family: sans-serif;">Shipping Destination</h3>
             <div style="font-size: 13px; color: #555555; background-color: #FAFAFA; border: 1px solid #EEEEEE; padding: 12px 16px; border-radius: 8px; line-height: 1.5; margin-bottom: 24px;">
-              <strong>Recipient:</strong> ${order.name}<br/>
-              <strong>Contact Number:</strong> ${order.phone}<br/>
-              <strong>Delivery Address:</strong> ${order.address}, ${order.city}, Pakistan
+              <strong>Recipient:</strong> ${name}<br/>
+              <strong>Contact Number:</strong> ${phone}<br/>
+              <strong>Delivery Address:</strong> ${address}, ${city}, Pakistan
             </div>
 
             <!-- Items Table -->
@@ -125,9 +146,9 @@ export class EmailService {
     if (transport) {
       try {
         await transport.sendMail({
-          from: `"Gohar's Organics" <${SMTP_USER}>`,
+          from: `"Gohar's Organics" <${getConfig().user}>`,
           to: order.email,
-          subject: `✨ Order Confirmation - Reference ${order.id} | Gohar's Organics`,
+          subject: `✨ Order Confirmation - Reference ${safeSubjectPart(order.id)} | Gohar's Organics`,
           html: emailHTML,
         });
         console.log(`[EmailService] Dispatched order confirmation email to customer: ${order.email}`);
@@ -137,7 +158,6 @@ export class EmailService {
       }
     }
 
-    // Console simulation logging
     console.log('\n========================================================================');
     console.log(`[EmailService - MOCK SEND] Customer Order Confirmation Email To: ${order.email}`);
     console.log(`Subject: ✨ Order Confirmation - Reference ${order.id} | Gohar's Organics`);
@@ -147,22 +167,28 @@ export class EmailService {
     return false;
   }
 
-  // Send Order Alert Notification to the business admin
   static async sendOrderNotificationToBusiness(order: Order): Promise<boolean> {
     const transport = this.getTransporter();
+    const { businessEmail } = getConfig();
     const itemsHTML = this.formatItemsHTML(order);
+    const name = escapeHtml(order.name);
+    const email = escapeHtml(order.email || 'N/A');
+    const orderId = escapeHtml(order.id);
+    const orderDate = escapeHtml(order.date);
+    const phone = escapeHtml(order.phone);
+    const address = escapeHtml(order.address);
+    const city = escapeHtml(order.city);
+    const whatsappNumber = String(order.phone || '').replace(/[^0-9]/g, '');
 
     const emailHTML = `
       <div style="background-color: #FFF9F4; padding: 40px 15px; font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif;">
         <div style="max-width: 600px; margin: 0 auto; background-color: #FFFFFF; border-radius: 16px; overflow: hidden; box-shadow: 0 4px 12px rgba(0,0,0,0.05); border: 1px solid #EAEAEA;">
-          
-          <!-- Header Banner -->
+
           <div style="background-color: #2D332D; padding: 32px 24px; text-align: center; color: #FAF8F5;">
             <h1 style="margin: 0; font-size: 20px; font-weight: bold; letter-spacing: 1px; text-transform: uppercase; color: #FFE6A3;">⚡ NEW ORDER ALERT!</h1>
             <p style="margin: 8px 0 0 0; font-size: 13px; opacity: 0.9;">Gohar's Organics Karachi Skincare Studio</p>
           </div>
 
-          <!-- Body Content -->
           <div style="padding: 32px 24px;">
             <h2 style="margin-top: 0; color: #2D332D; font-size: 18px; font-weight: bold; border-bottom: 2px solid #D1A066; padding-bottom: 10px;">ORDER METRICS</h2>
             <p style="color: #666666; font-size: 14px; line-height: 1.6;">
@@ -172,15 +198,14 @@ export class EmailService {
               A new customer has placed an order on Gohar's Organics. Please review and process the shipment.
             </p>
 
-            <!-- Order Meta Details -->
             <table style="width: 100%; background-color: #FAF8F5; border-radius: 8px; padding: 16px; margin: 24px 0; border: 1px solid #F0ECE6; font-size: 13px;">
               <tr>
                 <td style="color: #888888; font-weight: bold; padding-bottom: 6px;">Order Reference ID:</td>
-                <td style="color: #2D332D; font-weight: bold; padding-bottom: 6px; text-align: right; font-family: monospace; font-size: 14px;">${order.id}</td>
+                <td style="color: #2D332D; font-weight: bold; padding-bottom: 6px; text-align: right; font-family: monospace; font-size: 14px;">${orderId}</td>
               </tr>
               <tr>
                 <td style="color: #888888; font-weight: bold;">Placed Date:</td>
-                <td style="color: #2D332D; text-align: right;">${order.date}</td>
+                <td style="color: #2D332D; text-align: right;">${orderDate}</td>
               </tr>
               <tr>
                 <td style="color: #888888; font-weight: bold; padding-top: 6px;">COD Total Amount:</td>
@@ -188,16 +213,14 @@ export class EmailService {
               </tr>
             </table>
 
-            <!-- Customer Shipping Info -->
             <h3 style="color: #2D332D; font-size: 14px; font-weight: bold; margin-bottom: 12px; text-transform: uppercase; font-family: sans-serif;">Customer Details</h3>
             <div style="font-size: 13px; color: #555555; background-color: #FAFAFA; border: 1px solid #EEEEEE; padding: 12px 16px; border-radius: 8px; line-height: 1.6; margin-bottom: 24px;">
-              <strong>Full Name:</strong> ${order.name}<br/>
-              <strong>Email:</strong> ${order.email || 'N/A'}<br/>
-              <strong>Phone/WhatsApp:</strong> <a href="https://wa.me/${order.phone.replace(/[^0-9]/g, '')}" style="color: #788F76; font-weight: bold; text-decoration: none;">${order.phone} (WhatsApp Chat)</a><br/>
-              <strong>Delivery Address:</strong> ${order.address}, ${order.city}, Pakistan 🇵🇰
+              <strong>Full Name:</strong> ${name}<br/>
+              <strong>Email:</strong> ${email}<br/>
+              <strong>Phone/WhatsApp:</strong> <a href="https://wa.me/${whatsappNumber}" style="color: #788F76; font-weight: bold; text-decoration: none;">${phone} (WhatsApp Chat)</a><br/>
+              <strong>Delivery Address:</strong> ${address}, ${city}, Pakistan 🇵🇰
             </div>
 
-            <!-- Items Table -->
             <h3 style="color: #2D332D; font-size: 14px; font-weight: bold; margin-bottom: 12px; text-transform: uppercase; font-family: sans-serif;">Ordered Products</h3>
             <table style="width: 100%; border-collapse: collapse; margin-bottom: 24px;">
               <thead>
@@ -212,15 +235,13 @@ export class EmailService {
               </tbody>
             </table>
 
-            <!-- Footer Action Button for Admin -->
             <div style="text-align: center; margin-top: 32px;">
-              <a href="${process.env.APP_URL || '#'}" style="background-color: #788F76; color: #FFFFFF; font-weight: bold; padding: 12px 24px; border-radius: 8px; text-decoration: none; font-size: 14px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); display: inline-block;">
+              <a href="${escapeHtml(process.env.APP_URL || '#')}" style="background-color: #788F76; color: #FFFFFF; font-weight: bold; padding: 12px 24px; border-radius: 8px; text-decoration: none; font-size: 14px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); display: inline-block;">
                 Launch Admin Orders Dashboard
               </a>
             </div>
           </div>
 
-          <!-- Footer -->
           <div style="background-color: #FAF8F5; padding: 24px; border-top: 1px solid #EAEAEA; text-align: center; font-size: 11px; color: #888888;">
             <p style="margin: 0;">Gohar's Organics Skincare Studio Control Panel Email Alerts.</p>
           </div>
@@ -231,21 +252,20 @@ export class EmailService {
     if (transport) {
       try {
         await transport.sendMail({
-          from: `"Gohar's Control Panel" <${SMTP_USER}>`,
-          to: BUSINESS_EMAIL,
-          subject: `⚡ NEW ORDER RECEIVED - ID: ${order.id} | Gohar's Organics`,
+          from: `"Gohar's Control Panel" <${getConfig().user}>`,
+          to: businessEmail,
+          subject: `⚡ NEW ORDER RECEIVED - ID: ${safeSubjectPart(order.id)} | Gohar's Organics`,
           html: emailHTML,
         });
-        console.log(`[EmailService] Dispatched order notification alert to business admin: ${BUSINESS_EMAIL}`);
+        console.log(`[EmailService] Dispatched order notification alert to business admin: ${businessEmail}`);
         return true;
       } catch (err) {
         console.error('[EmailService] Error dispatching email to business admin:', err);
       }
     }
 
-    // Console simulation logging
     console.log('\n========================================================================');
-    console.log(`[EmailService - MOCK SEND] Business Order Alert Email To: ${BUSINESS_EMAIL}`);
+    console.log(`[EmailService - MOCK SEND] Business Order Alert Email To: ${businessEmail}`);
     console.log(`Subject: ⚡ NEW ORDER RECEIVED - ID: ${order.id} | Gohar's Organics`);
     console.log(`Order Total: ₨ ${order.total.toLocaleString()} from Customer: ${order.name} (${order.phone})`);
     console.log(`Customer Address: ${order.address}, ${order.city}`);

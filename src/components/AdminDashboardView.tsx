@@ -28,7 +28,7 @@ export default function AdminDashboardView({ token, currentUser, onProductsUpdat
   const [prodCategory, setProdCategory] = useState<'serum' | 'soap' | 'hair' | 'gifts'>('serum');
   const [prodPrice, setProdPrice] = useState(1000);
   const [prodOriginalPrice, setProdOriginalPrice] = useState(1500);
-  const [prodImage, setProdImage] = useState('/src/assets/images/hydra_glow_serum_1782659375871.jpg');
+  const [prodImage, setProdImage] = useState('/images/hydra_glow_serum_1782659375871.jpg');
   const [prodSkinType, setProdSkinType] = useState('All Skin Types');
   const [prodConcern, setProdConcern] = useState('Glow & Texture');
   const [prodDetails, setProdDetails] = useState('');
@@ -116,7 +116,7 @@ export default function AdminDashboardView({ token, currentUser, onProductsUpdat
       setProdCategory('serum');
       setProdPrice(1000);
       setProdOriginalPrice(1500);
-      setProdImage('/src/assets/images/hydra_glow_serum_1782659375871.jpg');
+      setProdImage('/images/hydra_glow_serum_1782659375871.jpg');
       setProdSkinType('All Skin Types');
       setProdConcern('Glow & Texture');
       setProdDetails('Deeply cleanses pores\nBrightens skin texture\nOrganic & vegan');
@@ -581,7 +581,7 @@ export default function AdminDashboardView({ token, currentUser, onProductsUpdat
                 <input
                   type="text"
                   required
-                  placeholder="/src/assets/images/hydra_glow_serum_1782659375871.jpg"
+                  placeholder="/images/hydra_glow_serum_1782659375871.jpg"
                   value={prodImage}
                   onChange={(e) => setProdImage(e.target.value)}
                   className="w-full bg-[#FAF8F5] border border-neutral-200 px-3 py-2.5 rounded-xl focus:outline-none focus:ring-1 focus:ring-[#788F76] text-neutral-800 font-mono"

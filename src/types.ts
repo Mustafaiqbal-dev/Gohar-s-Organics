@@ -36,6 +36,7 @@ export interface CartItem {
 
 export interface Order {
   id: string;
+  userId?: string;
   name: string;
   email: string;
   phone: string;
@@ -46,4 +47,5 @@ export interface Order {
   date: string;
   paymentMethod: 'cod'; // Cash on Delivery is extremely standard in Pakistan
   status: 'pending' | 'processing' | 'shipped' | 'delivered';
+  discountCode?: string;
 }

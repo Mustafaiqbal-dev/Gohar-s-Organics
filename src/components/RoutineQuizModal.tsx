@@ -8,13 +8,15 @@ interface RoutineQuizModalProps {
   onClose: () => void;
   onAddToCart: (product: Product, quantity: number) => void;
   openCart: () => void;
+  onRoutineAdded?: (couponCode: string) => void;
 }
 
 export default function RoutineQuizModal({
   isOpen,
   onClose,
   onAddToCart,
-  openCart
+  openCart,
+  onRoutineAdded
 }: RoutineQuizModalProps) {
   const [step, setStep] = useState(1);
   const [skinType, setSkinType] = useState('');
@@ -67,8 +69,8 @@ export default function RoutineQuizModal({
       onAddToCart(p, 1);
     });
     // Auto-fill custom coupon for quiz users
-    (window as any)._prefilledCoupon = 'WELCOME10';
-    
+    onRoutineAdded?.('WELCOME10');
+
     // Close quiz and open cart
     onClose();
     setTimeout(() => {

@@ -9,6 +9,7 @@ interface HeaderProps {
   setIsCartOpen: (isOpen: boolean) => void;
   favoritesCount: number;
   openFavorites: () => void;
+  onSearch: (query: string) => void;
   currentUser: any;
   onOpenAuthModal: () => void;
   onLogout: () => void;
@@ -21,6 +22,7 @@ export default function Header({
   setIsCartOpen,
   favoritesCount,
   openFavorites,
+  onSearch,
   currentUser,
   onOpenAuthModal,
   onLogout
@@ -158,8 +160,7 @@ export default function Header({
                 className="w-28 sm:w-48 bg-white border border-neutral-200 text-xs px-3 py-1.5 rounded-full text-[#2D332D] placeholder-neutral-400 focus:outline-none focus:ring-1 focus:ring-[#788F76] mr-1 transition-all duration-300 animate-scaleUp"
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') {
-                    setActiveTab('shop');
-                    (window as any)._shopSearchQuery = searchQuery;
+                    onSearch(searchQuery.trim());
                     setIsSearchOpen(false);
                   }
                 }}

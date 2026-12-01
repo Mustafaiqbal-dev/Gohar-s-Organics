@@ -35,9 +35,10 @@ import QuickViewModal from './components/QuickViewModal';
 import CartDrawer from './components/CartDrawer';
 import ReviewForm from './components/ReviewForm';
 import RoutineQuizModal from './components/RoutineQuizModal';
-import AuthModal from './components/AuthModal';
+import AuthModal, { type AuthPortal } from './components/AuthModal';
 import OrderHistoryView from './components/OrderHistoryView';
 import AdminDashboardView from './components/AdminDashboardView';
+import { computePriceBreakdown } from './utils/coupons';
 
 export default function App() {
   // State variables
@@ -46,9 +47,26 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState<any>(null);
   const [token, setToken] = useState<string | null>(null);
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
-  const [pendingCheckout, setPendingCheckout] = useState<{ discountCode: string, discountAmount: number } | null>(null);
-  const [cart, setCart] = useState<CartItem[]>([]);
-  const [favorites, setFavorites] = useState<string[]>([]);
+  const [authInitialMode, setAuthInitialMode] = useState<AuthPortal>('customer');
+  const [pendingCheckout, setPendingCheckout] = useState<{ discountCode: string } | null>(null);
+  const [cart, setCart] = useState<CartItem[]>(() => {
+    try {
+      const saved = localStorage.getItem('gohar_cart');
+      return saved ? JSON.parse(saved) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [favorites, setFavorites] = useState<string[]>(() => {
+    try {
+      const saved = localStorage.getItem('gohar_favorites');
+      return saved ? JSON.parse(saved) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [prefilledCoupon, setPrefilledCoupon] = useState<string | null>(null);
+  const [showOnlyFavorites, setShowOnlyFavorites] = useState(false);
   const [reviews, setReviews] = useState<Review[]>([]);
   const [isCartOpen, setIsCartOpen] = useState(false);
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
@@ -64,8 +82,8 @@ export default function App() {
   const [checkoutAddress, setCheckoutAddress] = useState('');
   const [checkoutCity, setCheckoutCity] = useState(PAKISTAN_CITIES[0]);
   const [checkoutDiscountCode, setCheckoutDiscountCode] = useState('');
-  const [checkoutDiscountAmount, setCheckoutDiscountAmount] = useState(0);
   const [placedOrder, setPlacedOrder] = useState<Order | null>(null);
+  const checkoutBreakdown = computePriceBreakdown(cart, checkoutDiscountCode);
 
   // Active quick view image modal for Instagram items
   const [activeInstaModal, setActiveInstaModal] = useState<any | null>(null);
@@ -111,19 +129,50 @@ export default function App() {
       setCheckoutAddress(parsedUser.address || '');
       setCheckoutCity(parsedUser.city || PAKISTAN_CITIES[0]);
     }
-    
-    // Check if search query was injected via header
-    const interval = setInterval(() => {
-      const q = (window as any)._shopSearchQuery;
-      if (q !== undefined) {
-        setSearchQuery(q);
-        setActiveTab('shop');
-        delete (window as any)._shopSearchQuery;
-      }
-    }, 500);
-
-    return () => clearInterval(interval);
   }, []);
+
+  // Persist the cart and wishlist between visits
+  useEffect(() => {
+    localStorage.setItem('gohar_cart', JSON.stringify(cart));
+  }, [cart]);
+
+  useEffect(() => {
+    localStorage.setItem('gohar_favorites', JSON.stringify(favorites));
+  }, [favorites]);
+
+  // Reconcile a persisted cart with the latest catalog (price/stock changes)
+  useEffect(() => {
+    if (products.length === 0) return;
+    setCart((prev) => {
+      let changed = false;
+      const next = prev
+        .map((item) => {
+          const latest = products.find((p) => p.id === item.product.id);
+          if (!latest) return item;
+          if (latest.stock <= 0) {
+            changed = true;
+            return null;
+          }
+          const quantity = Math.min(item.quantity, latest.stock);
+          if (
+            latest.price !== item.product.price ||
+            latest.stock !== item.product.stock ||
+            quantity !== item.quantity
+          ) {
+            changed = true;
+            return { product: latest, quantity };
+          }
+          return item;
+        })
+        .filter((item): item is CartItem => item !== null);
+      return changed ? next : prev;
+    });
+  }, [products]);
+
+  const openAuthModal = (portal: AuthPortal = 'customer') => {
+    setAuthInitialMode(portal);
+    setIsAuthModalOpen(true);
+  };
 
   const handleAuthSuccess = (newToken: string, newUser: any) => {
     setToken(newToken);
@@ -137,10 +186,16 @@ export default function App() {
     setCheckoutAddress(newUser.address || '');
     setCheckoutCity(newUser.city || PAKISTAN_CITIES[0]);
 
+    if (newUser.role === 'admin') {
+      // Sellers land in their control panel; the storefront stays available via the header.
+      setActiveTab('admin-dashboard');
+      setPendingCheckout(null);
+      return;
+    }
+
     // If there was a checkout pending, resume it now
     if (pendingCheckout) {
       setCheckoutDiscountCode(pendingCheckout.discountCode);
-      setCheckoutDiscountAmount(pendingCheckout.discountAmount);
       setIsCheckoutOpen(true);
       setPendingCheckout(null);
     }
@@ -156,25 +211,24 @@ export default function App() {
 
   // Sync favorites & cart count with title or state
   const handleToggleFavorite = (productId: string) => {
-    if (favorites.includes(productId)) {
-      setFavorites(favorites.filter(id => id !== productId));
-    } else {
-      setFavorites([...favorites, productId]);
-    }
+    setFavorites((prev) =>
+      prev.includes(productId) ? prev.filter((id) => id !== productId) : [...prev, productId]
+    );
   };
 
   const handleAddToCart = (product: Product, quantity: number) => {
-    const existingIndex = cart.findIndex((item) => item.product.id === product.id);
-    if (existingIndex > -1) {
-      const updatedCart = [...cart];
-      updatedCart[existingIndex].quantity = Math.min(
-        product.stock,
-        updatedCart[existingIndex].quantity + quantity
-      );
-      setCart(updatedCart);
-    } else {
-      setCart([...cart, { product, quantity }]);
-    }
+    if (product.stock <= 0) return;
+    setCart((prev) => {
+      const existingIndex = prev.findIndex((item) => item.product.id === product.id);
+      if (existingIndex > -1) {
+        return prev.map((item, index) =>
+          index === existingIndex
+            ? { ...item, product, quantity: Math.min(product.stock, item.quantity + quantity) }
+            : item
+        );
+      }
+      return [...prev, { product, quantity: Math.min(product.stock, Math.max(1, quantity)) }];
+    });
   };
 
   const handleUpdateCartQuantity = (productId: string, quantity: number) => {
@@ -182,31 +236,30 @@ export default function App() {
       handleRemoveCartItem(productId);
       return;
     }
-    const updatedCart = cart.map((item) => {
-      if (item.product.id === productId) {
-        return { ...item, quantity: Math.min(item.product.stock, quantity) };
-      }
-      return item;
-    });
-    setCart(updatedCart);
+    setCart((prev) =>
+      prev.map((item) =>
+        item.product.id === productId
+          ? { ...item, quantity: Math.min(item.product.stock, quantity) }
+          : item
+      )
+    );
   };
 
   const handleRemoveCartItem = (productId: string) => {
-    setCart(cart.filter((item) => item.product.id !== productId));
+    setCart((prev) => prev.filter((item) => item.product.id !== productId));
   };
 
   // Trigger checkout phase
-  const handleInitiateCheckout = (discountCode: string, discountAmount: number) => {
+  const handleInitiateCheckout = (discountCode: string) => {
     setIsCartOpen(false);
-    
+
     if (!currentUser) {
-      setPendingCheckout({ discountCode, discountAmount });
-      setIsAuthModalOpen(true);
+      setPendingCheckout({ discountCode });
+      openAuthModal('customer');
       return;
     }
 
     setCheckoutDiscountCode(discountCode);
-    setCheckoutDiscountAmount(discountAmount);
     setIsCheckoutOpen(true);
   };
 
@@ -215,6 +268,11 @@ export default function App() {
 
   const handlePlaceOrder = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (cart.length === 0) {
+      alert('Your cart is empty. Add a product before checking out.');
+      return;
+    }
+
     if (!checkoutName || !checkoutPhone || !checkoutAddress) {
       alert('Please fill out all required shipping details!');
       return;
@@ -222,22 +280,15 @@ export default function App() {
 
     setPlacingOrder(true);
 
-    const subtotal = cart.reduce((sum, item) => sum + item.product.price * item.quantity, 0);
-    const shippingFee = subtotal >= 3000 ? 0 : 200;
-    const finalTotal = Math.max(0, subtotal + shippingFee - checkoutDiscountAmount);
-
-    const newOrder: Order = {
-      id: `GOH-${Math.floor(100000 + Math.random() * 900000)}`,
+    // The server rebuilds the cart from the catalog, recomputes prices, and assigns the order ID.
+    const orderPayload = {
       name: checkoutName,
-      email: checkoutEmail,
+      email: checkoutEmail.trim() || undefined,
       phone: checkoutPhone,
       address: checkoutAddress,
       city: checkoutCity,
-      items: [...cart],
-      total: finalTotal,
-      date: new Date().toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' }),
-      paymentMethod: 'cod',
-      status: 'pending'
+      discountCode: checkoutBreakdown.discountCode || undefined,
+      items: cart.map((item) => ({ id: item.product.id, quantity: item.quantity }))
     };
 
     try {
@@ -249,7 +300,7 @@ export default function App() {
       const res = await fetch('/api/orders', {
         method: 'POST',
         headers,
-        body: JSON.stringify(newOrder)
+        body: JSON.stringify(orderPayload)
       });
 
       if (!res.ok) {
@@ -261,12 +312,15 @@ export default function App() {
       setPlacedOrder(savedOrder);
       setCart([]); // Clear cart
       setIsCheckoutOpen(false);
+      setCheckoutDiscountCode('');
+      setPrefilledCoupon(null);
 
-      // Reset checkout form fields
-      setCheckoutName('');
-      setCheckoutEmail('');
-      setCheckoutPhone('');
-      setCheckoutAddress('');
+      // Restore the saved profile details (guests keep an empty form).
+      setCheckoutName(currentUser?.name || '');
+      setCheckoutEmail(currentUser?.email || '');
+      setCheckoutPhone(currentUser?.phone || '');
+      setCheckoutAddress(currentUser?.address || '');
+      setCheckoutCity(currentUser?.city || PAKISTAN_CITIES[0]);
     } catch (err: any) {
       alert(err.message || 'An error occurred during order submission. Please try again.');
     } finally {
@@ -326,23 +380,23 @@ export default function App() {
   const INSTAGRAM_POSTS = [
     {
       id: 'post-1',
-      image: '/src/assets/images/acne_soap_facewash_1782659393455.jpg',
-      tag: 'Acne Soap & Facewash',
-      caption: 'If you have active breakouts, blemishes, or excess sebum, this Neem & Tea Tree soap is a lifesaver. Natural skincare made with love. 🌿',
+      image: '/images/Acne-facewash.webp',
+      tag: 'Salicylic Acid & Tea Tree Acne Facewash',
+      caption: 'A powerful yet gentle duo that tackles breakouts while keeping your skin calm, balanced, and refreshed. Deep-cleans pores and soothes irritation for clearer, healthier-looking skin. Perfect for acne-prone skin. 🌿✨',
       likes: '142',
       date: '2 hours ago'
     },
     {
       id: 'post-2',
-      image: '/src/assets/images/Neela-Soap.jpeg',
-      tag: 'Brand Philosophy',
-      caption: 'Dekh Behan! Stress kam karegi tabhi skin calm karegi. Take care of yourself, because self-care is skincare! 🌸💅',
+      image: '/images/Neela-Soap.jpeg',
+      tag: 'Moroccan Nila Soap',
+      caption: 'Moroccan Nila Soap – Deeply cleanses, refreshes, and nurtures your skin with natural ingredients. Ideal for a fresh, pure feel every day. Gentle, effective, and toxin-free care for all skin types. 🌿✨',
       likes: '286',
       date: '1 day ago'
     },
     {
       id: 'post-3',
-      image: '/src/assets/images/hydra_glow_serum_1782659375871.jpg',
+      image: '/images/Serum_insta-post.jpeg',
       tag: 'Hydra-Glow Serum',
       caption: 'Formulated with Kojic Acid, Hyaluronic Acid, and Niacinamide. Enjoy a plump, radiant glow without toxic chemicals. 50% Off on first order! ✨',
       likes: '341',
@@ -350,15 +404,15 @@ export default function App() {
     },
     {
       id: 'post-4',
-      image: '/src/assets/images/root_revival_oil_1782659414069.jpg',
-      tag: 'Root Revival Hair Oil',
-      caption: 'Stronger roots and thick, shiny hair in just 3 months! Infused with 100% organic Rosemary and Sweet Cinnamon bark. 🪵',
+      image: '/images/VIT C Rich Soap 2.jpeg',
+      tag: 'Vitamin C Rich Orange Soap',
+      caption: 'Vitamin C Rich Orange Soap – Infused with natural Vitamin C to brighten, even skin tone, and give you a fresh, radiant glow. Free from harsh chemicals and toxins. Gentle yet effective for daily use. 🍊✨',
       likes: '198',
       date: '5 days ago'
     },
     {
       id: 'post-5',
-      image: '/src/assets/images/mini_heart_soaps_1782659463111.jpg',
+      image: '/images/mini-soap-insta.jpg',
       tag: 'Mini Heart Soaps',
       caption: 'Introducing our cute, pocket-sized Mini Heart Soaps. Made for school, college, and university girls to easily carry in their bags. Hydrating rose extracts included! 💕',
       likes: '254',
@@ -366,14 +420,26 @@ export default function App() {
     }
   ];
 
+  // Concern options map to keywords used by the catalog's free-text concern labels.
+  const CONCERN_KEYWORDS: Record<string, string[]> = {
+    acne: ['acne', 'breakout', 'blemish'],
+    glow: ['glow', 'dull', 'dark spot', 'pigment', 'hydration'],
+    hair: ['hair'],
+    hygiene: ['hygiene', 'self-care', 'portable']
+  };
+
   // Filters for Shop page
   const filteredProducts = (products.length > 0 ? products : PRODUCTS).filter((product) => {
     const matchesCategory = activeCategory === 'all' || product.category === activeCategory;
-    const matchesConcern = selectedSkinConcern === 'all' || product.concern?.toLowerCase().includes(selectedSkinConcern.toLowerCase());
+    const concern = product.concern?.toLowerCase() || '';
+    const matchesConcern =
+      selectedSkinConcern === 'all' ||
+      (CONCERN_KEYWORDS[selectedSkinConcern] || []).some((keyword) => concern.includes(keyword));
+    const matchesFavorite = !showOnlyFavorites || favorites.includes(product.id);
     const matchesSearch = product.name.toLowerCase().includes(searchQuery.toLowerCase()) || 
                           product.tagline?.toLowerCase().includes(searchQuery.toLowerCase()) ||
                           product.description.toLowerCase().includes(searchQuery.toLowerCase());
-    return matchesCategory && matchesConcern && matchesSearch;
+    return matchesCategory && matchesConcern && matchesFavorite && matchesSearch;
   });
 
   return (
@@ -387,18 +453,18 @@ export default function App() {
         favoritesCount={favorites.length}
         openFavorites={() => {
           setActiveTab('shop');
-          // Filter to items that are favorites
           setActiveCategory('all');
           setSelectedSkinConcern('all');
           setSearchQuery('');
-          // Temporary flag to filter only favorites on shop
-          (window as any)._showOnlyFavorites = true;
-          // Trigger a re-render by appending something to state
-          setSearchQuery(' ');
-          setTimeout(() => setSearchQuery(''), 50);
+          setShowOnlyFavorites(true);
+        }}
+        onSearch={(query) => {
+          setSearchQuery(query);
+          setShowOnlyFavorites(false);
+          setActiveTab('shop');
         }}
         currentUser={currentUser}
-        onOpenAuthModal={() => setIsAuthModalOpen(true)}
+        onOpenAuthModal={() => openAuthModal('customer')}
         onLogout={handleLogout}
       />
 
@@ -523,7 +589,7 @@ export default function App() {
                           className="relative w-full aspect-[4/5] sm:h-[480px] rounded-[32px] overflow-hidden shadow-2xl border-8 border-white/80 backdrop-blur-xs transform hover:rotate-1 transition-transform duration-500 bg-[#FAF8F5]"
                         >
                           <img
-                            src="/src/assets/images/hero_skincare_banner_1782659352903.jpg"
+                            src="/images/hero_skincare_banner_1782659352903.jpg"
                             alt="Gohar's Organics Skincare Bottle Showcase"
                             className="w-full h-full object-cover"
                             referrerPolicy="no-referrer"
@@ -832,7 +898,7 @@ export default function App() {
 
                   <div className="lg:col-span-6 relative aspect-video md:h-[320px] rounded-[32px] overflow-hidden shadow-2xl border-4 border-white">
                     <img
-                      src="/src/assets/images/hero_skincare_banner_1782659352903.jpg"
+                      src="/images/hero_skincare_banner_1782659352903.jpg"
                       alt="Handcrafting pure botanical soaps in Karachi studio"
                       className="absolute inset-0 w-full h-full object-cover"
                       referrerPolicy="no-referrer"
@@ -1079,7 +1145,7 @@ export default function App() {
 
                     <div className="lg:col-span-5 h-[280px] lg:h-auto min-h-[320px] relative">
                       <img
-                        src="/src/assets/images/mini_heart_soaps_1782659463111.jpg"
+                        src="/images/mini_heart_soaps_1782659463111.jpg"
                         alt="Handcrafted Mini Heart Soaps Package"
                         className="absolute inset-0 w-full h-full object-cover"
                         referrerPolicy="no-referrer"
@@ -1125,13 +1191,10 @@ export default function App() {
                         id={`cat-btn-${cat.id}`}
                         onClick={() => {
                           setActiveCategory(cat.id);
-                          // Clear favorites-only flag if custom clicked
-                          if ((window as any)._showOnlyFavorites) {
-                            delete (window as any)._showOnlyFavorites;
-                          }
+                          setShowOnlyFavorites(false);
                         }}
                         className={`px-4 py-2 rounded-lg text-xs font-semibold tracking-wide transition-all cursor-pointer ${
-                          activeCategory === cat.id && !(window as any)._showOnlyFavorites
+                          activeCategory === cat.id && !showOnlyFavorites
                             ? 'bg-[#788F76] text-[#FAF8F5] shadow-xs'
                             : 'bg-[#FAF8F5] text-neutral-600 hover:bg-neutral-100 hover:text-neutral-900'
                         }`}
@@ -1143,14 +1206,9 @@ export default function App() {
                     {favorites.length > 0 && (
                       <button
                         id="favorites-filter-btn"
-                        onClick={() => {
-                          (window as any)._showOnlyFavorites = true;
-                          // Force state trigger
-                          setSearchQuery(searchQuery + ' ');
-                          setTimeout(() => setSearchQuery(searchQuery.trim()), 20);
-                        }}
+                        onClick={() => setShowOnlyFavorites(true)}
                         className={`px-4 py-2 rounded-lg text-xs font-semibold tracking-wide transition-all flex items-center gap-1.5 cursor-pointer ${
-                          (window as any)._showOnlyFavorites
+                          showOnlyFavorites
                             ? 'bg-red-500 text-[#FAF8F5] shadow-xs'
                             : 'bg-red-50/70 text-red-500 hover:bg-red-50'
                         }`}
@@ -1220,21 +1278,16 @@ export default function App() {
                 {/* Catalog Counts */}
                 <div className="flex justify-between items-center text-xs text-neutral-500">
                   <span>
-                    Showing {
-                      filteredProducts.filter(p => {
-                        if ((window as any)._showOnlyFavorites) return favorites.includes(p.id);
-                        return true;
-                      }).length
-                    } of {(products.length > 0 ? products : PRODUCTS).length} natural skincare products
+                    Showing {filteredProducts.length} of {(products.length > 0 ? products : PRODUCTS).length} natural skincare products
                   </span>
-                  {((window as any)._showOnlyFavorites || activeCategory !== 'all' || selectedSkinConcern !== 'all' || searchQuery) && (
+                  {(showOnlyFavorites || activeCategory !== 'all' || selectedSkinConcern !== 'all' || searchQuery) && (
                     <button
                       id="clear-filters-btn"
                       onClick={() => {
                         setActiveCategory('all');
                         setSelectedSkinConcern('all');
                         setSearchQuery('');
-                        delete (window as any)._showOnlyFavorites;
+                        setShowOnlyFavorites(false);
                       }}
                       className="text-[#788F76] hover:underline font-semibold cursor-pointer"
                     >
@@ -1245,10 +1298,7 @@ export default function App() {
 
                 {/* Products Grid */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-8">
-                  {filteredProducts.filter(p => {
-                    if ((window as any)._showOnlyFavorites) return favorites.includes(p.id);
-                    return true;
-                  }).length === 0 ? (
+                  {filteredProducts.length === 0 ? (
                     <div className="col-span-full py-16 flex flex-col items-center justify-center text-center space-y-4 bg-white rounded-3xl border border-neutral-100">
                       <div className="w-14 h-14 bg-neutral-50 rounded-full flex items-center justify-center text-neutral-400">
                         <Filter className="w-6 h-6" />
@@ -1263,7 +1313,7 @@ export default function App() {
                           setActiveCategory('all');
                           setSelectedSkinConcern('all');
                           setSearchQuery('');
-                          delete (window as any)._showOnlyFavorites;
+                          setShowOnlyFavorites(false);
                         }}
                         className="bg-[#788F76] text-white hover:bg-[#5E725C] text-xs font-semibold px-6 py-2.5 rounded-lg transition-colors cursor-pointer"
                       >
@@ -1271,10 +1321,7 @@ export default function App() {
                       </button>
                     </div>
                   ) : (
-                    filteredProducts.filter(p => {
-                      if ((window as any)._showOnlyFavorites) return favorites.includes(p.id);
-                      return true;
-                    }).map((product) => {
+                    filteredProducts.map((product) => {
                       const isProductInFav = favorites.includes(product.id);
                       const discountPercent = product.originalPrice
                         ? Math.round(((product.originalPrice - product.price) / product.originalPrice) * 100)
@@ -1358,10 +1405,15 @@ export default function App() {
                               <button
                                 id={`shop-add-cart-btn-${product.id}`}
                                 onClick={() => handleAddToCart(product, 1)}
-                                className="bg-[#788F76]/10 text-[#788F76] hover:bg-[#788F76] hover:text-white text-xs font-semibold px-2.5 py-1.5 rounded-lg flex items-center gap-1 transition-all cursor-pointer"
+                                disabled={product.stock <= 0}
+                                className={`text-xs font-semibold px-2.5 py-1.5 rounded-lg flex items-center gap-1 transition-all ${
+                                  product.stock <= 0
+                                    ? 'bg-neutral-100 text-neutral-400 cursor-not-allowed'
+                                    : 'bg-[#788F76]/10 text-[#788F76] hover:bg-[#788F76] hover:text-white cursor-pointer'
+                                }`}
                               >
                                 <ShoppingBag className="w-3.5 h-3.5" />
-                                <span>Add</span>
+                                <span>{product.stock <= 0 ? 'Sold Out' : 'Add'}</span>
                               </button>
                             </div>
                           </div>
@@ -1405,7 +1457,7 @@ export default function App() {
 
                   <div className="lg:col-span-6 h-[340px] md:h-[420px] rounded-3xl overflow-hidden shadow-xl border-4 border-white relative">
                     <img
-                      src="/src/assets/images/hero_skincare_banner_1782659352903.jpg"
+                      src="/images/hero_skincare_banner_1782659352903.jpg"
                       alt="Handcrafting organic skincare"
                       className="absolute inset-0 w-full h-full object-cover"
                       referrerPolicy="no-referrer"
@@ -1937,13 +1989,16 @@ export default function App() {
         onUpdateQuantity={handleUpdateCartQuantity}
         onRemoveItem={handleRemoveCartItem}
         onCheckout={handleInitiateCheckout}
+        prefillCoupon={prefilledCoupon}
+        onPrefillConsumed={() => setPrefilledCoupon(null)}
       />
 
-      {/* User Authentication Modal */}
+      {/* User Authentication Modal — customer and admin portals */}
       <AuthModal
         isOpen={isAuthModalOpen}
         onClose={() => setIsAuthModalOpen(false)}
         onAuthSuccess={handleAuthSuccess}
+        initialMode={authInitialMode}
       />
 
       {/* Instagram Bento Grid Detailed Mockup Modal */}
@@ -2129,29 +2184,23 @@ export default function App() {
                 <div className="space-y-2 text-xs pt-2">
                   <div className="flex justify-between text-neutral-500">
                     <span>Subtotal:</span>
-                    <span className="font-semibold text-neutral-700">₨ {cart.reduce((s, i) => s + i.product.price * i.quantity, 0).toLocaleString()}</span>
+                    <span className="font-semibold text-neutral-700">₨ {checkoutBreakdown.subtotal.toLocaleString()}</span>
                   </div>
                   <div className="flex justify-between text-neutral-500">
                     <span>Delivery Fee:</span>
                     <span className="font-semibold text-neutral-700">
-                      {cart.reduce((s, i) => s + i.product.price * i.quantity, 0) >= 3000 ? 'FREE' : '₨ 200'}
+                      {checkoutBreakdown.shipping === 0 ? 'FREE' : `₨ ${checkoutBreakdown.shipping.toLocaleString()}`}
                     </span>
                   </div>
-                  {checkoutDiscountAmount > 0 && (
+                  {checkoutBreakdown.discount > 0 && (
                     <div className="flex justify-between text-[#788F76] font-semibold">
-                      <span>Discount ({checkoutDiscountCode}):</span>
-                      <span>- ₨ {checkoutDiscountAmount.toLocaleString()}</span>
+                      <span>Discount ({checkoutBreakdown.discountCode}):</span>
+                      <span>- ₨ {checkoutBreakdown.discount.toLocaleString()}</span>
                     </div>
                   )}
                   <div className="flex justify-between text-sm font-bold border-t border-neutral-200 pt-2 text-[#2D332D]">
                     <span>Total Amount:</span>
-                    <span className="text-[#788F76]">
-                      ₨ {(
-                        cart.reduce((s, i) => s + i.product.price * i.quantity, 0) +
-                        (cart.reduce((s, i) => s + i.product.price * i.quantity, 0) >= 3000 ? 0 : 200) -
-                        checkoutDiscountAmount
-                      ).toLocaleString()}
-                    </span>
+                    <span className="text-[#788F76]">₨ {checkoutBreakdown.total.toLocaleString()}</span>
                   </div>
                 </div>
               </div>
@@ -2259,6 +2308,7 @@ export default function App() {
         onClose={() => setIsQuizOpen(false)}
         onAddToCart={handleAddToCart}
         openCart={() => setIsCartOpen(true)}
+        onRoutineAdded={(couponCode) => setPrefilledCoupon(couponCode)}
       />
 
       {/* Branded Footer */}
@@ -2267,6 +2317,7 @@ export default function App() {
         onSubscribe={(email) => {
           alert(`Awesome! ${email} has been subscribed to Gohar's Organics. We've sent a 10% discount promo WELCOME10 to your inbox. 🌸`);
         }}
+        onStaffLogin={() => openAuthModal('admin')}
       />
     </div>
   );

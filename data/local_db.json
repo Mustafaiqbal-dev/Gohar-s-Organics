@@ -1,5 +1,17 @@
 {
-  "users": [],
+  "users": [
+    {
+      "id": "usr_9fat22be3",
+      "name": "Store Admin",
+      "email": "admin@goharsorganics.com",
+      "passwordHash": "$2b$10$/fyLSb8xe5QYiB.V9E1dl.iqoNREY/CLU2Eg/YKZGo3X3bnLUlzX2",
+      "role": "admin",
+      "phone": "",
+      "address": "",
+      "city": "Karachi",
+      "createdAt": "2026-11-25T13:42:07.245Z"
+    }
+  ],
   "products": [
     {
       "id": "hydra-glow-serum",
@@ -9,7 +21,7 @@
       "category": "serum",
       "price": 1850,
       "originalPrice": 3700,
-      "image": "/src/assets/images/hydra_glow_serum_1782659375871.jpg",
+      "image": "/images/Hydra-glow-Serum.jpeg",
       "rating": 4.9,
       "reviewsCount": 148,
       "isFeatured": true,
@@ -35,7 +47,7 @@
       "category": "soap",
       "price": 850,
       "originalPrice": 1200,
-      "image": "/src/assets/images/acne_soap_facewash_1782659393455.jpg",
+      "image": "/images/Acne-Soap-2.jpeg",
       "rating": 4.8,
       "reviewsCount": 94,
       "isFeatured": true,
@@ -60,7 +72,7 @@
       "category": "hair",
       "price": 1950,
       "originalPrice": 2800,
-      "image": "/src/assets/images/root_revival_oil_1782659414069.jpg",
+      "image": "/images/Root-Rivival-Hair-Oil.jpeg",
       "rating": 4.9,
       "reviewsCount": 215,
       "isFeatured": true,
@@ -85,7 +97,7 @@
       "category": "gifts",
       "price": 650,
       "originalPrice": 900,
-      "image": "/src/assets/images/mini_heart_soaps_1782659463111.jpg",
+      "image": "/images/Mini-heart-soap.jpeg",
       "rating": 4.7,
       "reviewsCount": 62,
       "isFeatured": false,
