@@ -148,6 +148,8 @@ export default function OrderHistoryView({ token, currentUser, setActiveTab }: O
                   <div className="space-y-1">
                     <span className="text-[10px] font-mono text-neutral-400 font-bold block">ORDER REFERENCE ID</span>
                     <strong className="text-neutral-800 font-bold font-mono text-sm uppercase">{order.id}</strong>
+                    <span className="text-[10px] font-mono text-neutral-400 font-bold block mt-2">PUBLIC TRACKING CODE</span>
+                    <strong className="text-neutral-700 font-bold font-mono text-xs uppercase">{order.trackingCode || 'Preparing code...'}</strong>
                   </div>
                   <div>
                     <span className="text-[10px] font-mono text-neutral-400 font-bold block">DATE PLACED</span>
@@ -221,7 +223,7 @@ export default function OrderHistoryView({ token, currentUser, setActiveTab }: O
                         {[
                           { step: 1, label: 'Order Placed', desc: 'Handcrafted weekly in small batches', done: currentStep >= 1 },
                           { step: 2, label: 'Assured', desc: 'Dermatologist formulation verification', done: currentStep >= 2 },
-                          { step: 3, label: 'Dispatched', desc: 'Dispatched via Leopards Karachi Hub', done: currentStep >= 4 }, // shipped
+                          { step: 3, label: 'Dispatched', desc: 'Dispatched via Leopards Karachi Hub', done: currentStep >= 3 },
                           { step: 4, label: 'In Transit', desc: `En-route to ${order.city} center`, done: currentStep >= 4 },
                           { step: 5, label: 'Delivered', desc: 'Signed successfully by recipient', done: currentStep >= 5 }
                         ].map((m) => (

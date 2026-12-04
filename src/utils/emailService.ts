@@ -62,6 +62,7 @@ export class EmailService {
     const itemsHTML = this.formatItemsHTML(order);
     const name = escapeHtml(order.name);
     const orderId = escapeHtml(order.id);
+    const trackingCode = escapeHtml(order.trackingCode || 'Available in your account order history');
     const orderDate = escapeHtml(order.date);
     const phone = escapeHtml(order.phone);
     const address = escapeHtml(order.address);
@@ -92,6 +93,10 @@ export class EmailService {
               <tr>
                 <td style="color: #888888; font-weight: bold; padding-bottom: 6px;">Order Reference ID:</td>
                 <td style="color: #2D332D; font-weight: bold; padding-bottom: 6px; text-align: right; font-family: monospace; font-size: 14px;">${orderId}</td>
+              </tr>
+              <tr>
+                <td style="color: #888888; font-weight: bold; padding-bottom: 6px;">Public Tracking Code:</td>
+                <td style="color: #2D332D; font-weight: bold; padding-bottom: 6px; text-align: right; font-family: monospace; font-size: 14px;">${trackingCode}</td>
               </tr>
               <tr>
                 <td style="color: #888888; font-weight: bold;">Placed Date:</td>
@@ -151,7 +156,7 @@ export class EmailService {
           subject: `✨ Order Confirmation - Reference ${safeSubjectPart(order.id)} | Gohar's Organics`,
           html: emailHTML,
         });
-        console.log(`[EmailService] Dispatched order confirmation email to customer: ${order.email}`);
+        console.log(`[EmailService] Dispatched order confirmation email for order: ${order.id}`);
         return true;
       } catch (err) {
         console.error('[EmailService] Error dispatching email to customer:', err);
@@ -159,10 +164,9 @@ export class EmailService {
     }
 
     console.log('\n========================================================================');
-    console.log(`[EmailService - MOCK SEND] Customer Order Confirmation Email To: ${order.email}`);
+    console.log(`[EmailService - MOCK SEND] Customer order confirmation prepared for order: ${order.id}`);
     console.log(`Subject: ✨ Order Confirmation - Reference ${order.id} | Gohar's Organics`);
     console.log(`Order Total: ₨ ${order.total.toLocaleString()} via Cash on Delivery`);
-    console.log(`Destination: ${order.address}, ${order.city}`);
     console.log('========================================================================\n');
     return false;
   }
@@ -174,6 +178,7 @@ export class EmailService {
     const name = escapeHtml(order.name);
     const email = escapeHtml(order.email || 'N/A');
     const orderId = escapeHtml(order.id);
+    const trackingCode = escapeHtml(order.trackingCode || 'Available in your account order history');
     const orderDate = escapeHtml(order.date);
     const phone = escapeHtml(order.phone);
     const address = escapeHtml(order.address);
@@ -202,6 +207,10 @@ export class EmailService {
               <tr>
                 <td style="color: #888888; font-weight: bold; padding-bottom: 6px;">Order Reference ID:</td>
                 <td style="color: #2D332D; font-weight: bold; padding-bottom: 6px; text-align: right; font-family: monospace; font-size: 14px;">${orderId}</td>
+              </tr>
+              <tr>
+                <td style="color: #888888; font-weight: bold; padding-bottom: 6px;">Public Tracking Code:</td>
+                <td style="color: #2D332D; font-weight: bold; padding-bottom: 6px; text-align: right; font-family: monospace; font-size: 14px;">${trackingCode}</td>
               </tr>
               <tr>
                 <td style="color: #888888; font-weight: bold;">Placed Date:</td>
@@ -257,7 +266,7 @@ export class EmailService {
           subject: `⚡ NEW ORDER RECEIVED - ID: ${safeSubjectPart(order.id)} | Gohar's Organics`,
           html: emailHTML,
         });
-        console.log(`[EmailService] Dispatched order notification alert to business admin: ${businessEmail}`);
+        console.log(`[EmailService] Dispatched order notification for order: ${order.id}`);
         return true;
       } catch (err) {
         console.error('[EmailService] Error dispatching email to business admin:', err);
@@ -265,10 +274,8 @@ export class EmailService {
     }
 
     console.log('\n========================================================================');
-    console.log(`[EmailService - MOCK SEND] Business Order Alert Email To: ${businessEmail}`);
+    console.log(`[EmailService - MOCK SEND] Business order alert prepared for order: ${order.id}`);
     console.log(`Subject: ⚡ NEW ORDER RECEIVED - ID: ${order.id} | Gohar's Organics`);
-    console.log(`Order Total: ₨ ${order.total.toLocaleString()} from Customer: ${order.name} (${order.phone})`);
-    console.log(`Customer Address: ${order.address}, ${order.city}`);
     console.log('========================================================================\n');
     return false;
   }

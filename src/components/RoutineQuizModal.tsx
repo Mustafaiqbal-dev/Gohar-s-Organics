@@ -1,11 +1,11 @@
 import React, { useState } from 'react';
-import { X, Sparkles, Check, ShoppingBag, ArrowRight, ShieldCheck, Heart, RefreshCw } from 'lucide-react';
+import { X, Sparkles, ShoppingBag, ArrowRight, ShieldCheck, RefreshCw } from 'lucide-react';
 import { Product } from '../types';
-import { PRODUCTS } from '../data';
 
 interface RoutineQuizModalProps {
   isOpen: boolean;
   onClose: () => void;
+  products: Product[];
   onAddToCart: (product: Product, quantity: number) => void;
   openCart: () => void;
   onRoutineAdded?: (couponCode: string) => void;
@@ -14,6 +14,7 @@ interface RoutineQuizModalProps {
 export default function RoutineQuizModal({
   isOpen,
   onClose,
+  products,
   onAddToCart,
   openCart,
   onRoutineAdded
@@ -25,53 +26,83 @@ export default function RoutineQuizModal({
 
   if (!isOpen) return null;
 
-  // Calculate recommendation based on answers
+  const activeProducts = products.filter((p) => p.status !== 'draft');
+
+  const findMatchingProduct = (keywords: string[], categoryFallback?: string): Product | undefined => {
+    const byKeyword = activeProducts.find((p) => {
+      const haystack = `${p.id} ${p.name} ${p.concern || ''} ${p.skinType || ''} ${p.category} ${p.description}`.toLowerCase();
+      return keywords.some((kw) => haystack.includes(kw));
+    });
+    if (byKeyword) return byKeyword;
+    if (categoryFallback) {
+      return activeProducts.find((p) => p.category.toLowerCase() === categoryFallback.toLowerCase());
+    }
+    return undefined;
+  };
+
+  // Calculate recommendation dynamically from DB products
   const getRecommendation = () => {
-    let recommendedProducts: Product[] = [];
+    const recommendedProducts: Product[] = [];
     let title = '';
     let description = '';
 
+    const pushUnique = (item?: Product) => {
+      if (item && !recommendedProducts.some((p) => p.id === item.id)) {
+        recommendedProducts.push(item);
+      }
+    };
+
+    if (activeProducts.length === 0) {
+      return {
+        products: [],
+        title: 'No Products Available',
+        description: 'There are currently no active products in our catalog to recommend.'
+      };
+    }
+
     if (concern === 'acne') {
-      const soap = PRODUCTS.find(p => p.id === 'acne-soap');
-      const serum = PRODUCTS.find(p => p.id === 'hydra-glow-serum');
-      if (soap) recommendedProducts.push(soap);
-      if (serum && routineComplexity === 'ritual') recommendedProducts.push(serum);
+      pushUnique(findMatchingProduct(['acne', 'neem', 'tea tree', 'clarifying', 'breakout'], 'soap'));
+      if (routineComplexity === 'ritual') {
+        pushUnique(findMatchingProduct(['hydra-glow', 'serum', 'niacinamide', 'glow'], 'serum'));
+      }
       title = 'Purifying Clarifying Ritual 🌿';
-      description = 'Based on your concern with breakouts and oily skin, we recommend our cold-processed Neem & Tea Tree soap to purge pores, paired with a gentle hydration lock to prevent over-drying.';
+      description = 'Based on your concern with breakouts and oily skin, we recommend our purifying cleanser to purge pores, paired with gentle hydration to prevent over-drying.';
     } else if (concern === 'glow' || concern === 'all') {
-      const serum = PRODUCTS.find(p => p.id === 'hydra-glow-serum');
-      const soap = PRODUCTS.find(p => p.id === 'acne-soap');
-      if (serum) recommendedProducts.push(serum);
-      if (soap && routineComplexity === 'ritual') recommendedProducts.push(soap);
+      pushUnique(findMatchingProduct(['hydra-glow', 'glow', 'brightening', 'hyaluronic', 'serum'], 'serum'));
+      if (routineComplexity === 'ritual') {
+        pushUnique(findMatchingProduct(['acne', 'soap', 'cleanser'], 'soap'));
+      }
       title = 'Ultra-Hydra Glow Ritual ✨';
-      description = 'To address dullness and target hyperpigmentation, Gohar’s active Hydra-Glow Serum with Kojic Acid and Niacinamide is your holy grail. It creates a dynamic moisture shield for instant glass-skin radiance.';
+      description = 'To address dullness and target hyperpigmentation, our hydrating brightening serum creates a dynamic moisture shield for radiant glass-skin glow.';
     } else if (concern === 'hair') {
-      const oil = PRODUCTS.find(p => p.id === 'root-revival');
-      if (oil) recommendedProducts.push(oil);
+      pushUnique(findMatchingProduct(['hair', 'root', 'rosemary', 'oil'], 'hair'));
       title = 'Root Revival Botanical Therapy 🪵';
-      description = 'Karachi’s salty water and high humidity can strip hair follicles. Our Rosemary & Sweet Cinnamon infusion is clinically engineered to arrest fall, stimulate blood circulation, and double hair density.';
+      description = 'Hard water and high humidity can strip hair follicles. Botanical oil infusion helps arrest hair fall, stimulate scalp circulation, and support hair density.';
     } else {
-      // Default / Portable self care
-      const heartSoaps = PRODUCTS.find(p => p.id === 'mini-heart-soaps');
-      const soap = PRODUCTS.find(p => p.id === 'acne-soap');
-      if (heartSoaps) recommendedProducts.push(heartSoaps);
-      if (soap && routineComplexity === 'ritual') recommendedProducts.push(soap);
+      pushUnique(findMatchingProduct(['mini', 'heart', 'portable', 'gift', 'rose'], 'gifts'));
+      if (routineComplexity === 'ritual') {
+        pushUnique(findMatchingProduct(['soap', 'acne', 'cleanser'], 'soap'));
+      }
       title = 'On-The-Go Botanical Protection 💕';
-      description = 'Keep your hygiene gentle and beautifully aromatic. Our rose-extract travel mini-hearts keep hands soft and clear of bacteria while attending school, university, or active workplaces.';
+      description = 'Keep your daily hygiene gentle and naturally aromatic with portable botanical cleansers formulated for everyday travel and busy routines.';
+    }
+
+    if (recommendedProducts.length === 0) {
+      pushUnique(activeProducts[0]);
     }
 
     return { products: recommendedProducts, title, description };
   };
 
   const handleAddRoutineToCart = () => {
-    const { products } = getRecommendation();
-    products.forEach(p => {
+    const { products: recProducts } = getRecommendation();
+    if (recProducts.length === 0) return;
+
+    recProducts.forEach((p) => {
       onAddToCart(p, 1);
     });
-    // Auto-fill custom coupon for quiz users
     onRoutineAdded?.('WELCOME10');
 
-    // Close quiz and open cart
     onClose();
     setTimeout(() => {
       openCart();
@@ -89,12 +120,9 @@ export default function RoutineQuizModal({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-fadeIn">
-      {/* Backdrop */}
       <div className="absolute inset-0 cursor-pointer" onClick={onClose} />
 
-      {/* Container */}
       <div className="bg-[#FAF8F5] text-[#2D332D] rounded-3xl overflow-hidden w-full max-w-2xl relative z-10 shadow-2xl animate-scaleUp max-h-[92vh] overflow-y-auto">
-        {/* Close Button */}
         <button
           onClick={onClose}
           className="absolute top-4 right-4 p-2 bg-white/80 hover:bg-white text-neutral-700 hover:text-black rounded-full shadow-md transition-all z-20 cursor-pointer"
@@ -103,7 +131,6 @@ export default function RoutineQuizModal({
           <X className="w-5 h-5" />
         </button>
 
-        {/* Header Cover */}
         <div className="bg-[#788F76] text-[#FAF8F5] p-8 text-center space-y-2 relative overflow-hidden">
           <div className="absolute top-0 right-0 w-32 h-32 bg-white/10 rounded-full blur-3xl pointer-events-none" />
           <div className="inline-flex items-center gap-1.5 px-3 py-1 bg-white/10 rounded-full text-xs font-semibold uppercase tracking-wider font-mono">
@@ -118,7 +145,6 @@ export default function RoutineQuizModal({
           </p>
         </div>
 
-        {/* Quiz Steps Body */}
         <div className="p-6 md:p-8">
           {step === 1 && (
             <div className="space-y-6 text-left animate-fadeIn">
@@ -236,8 +262,6 @@ export default function RoutineQuizModal({
 
           {step === 4 && (
             <div className="space-y-6 text-left animate-fadeIn">
-              
-              {/* Recommendation summary card */}
               <div className="bg-[#788F76]/5 border border-[#788F76]/20 rounded-2xl p-5 space-y-3">
                 <div className="flex justify-between items-center">
                   <span className="text-[10px] font-mono uppercase tracking-[0.2em] text-[#788F76] font-bold">Your Ideal Routine matches:</span>
@@ -253,43 +277,47 @@ export default function RoutineQuizModal({
                 <p className="text-xs text-neutral-600 leading-relaxed">{recommendation.description}</p>
               </div>
 
-              {/* Recommended products list */}
               <div className="space-y-4">
                 <h4 className="text-xs font-mono uppercase tracking-wider text-neutral-400 font-bold">Recommended Botanical Products:</h4>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  {recommendation.products.map(prod => (
-                    <div key={prod.id} className="bg-white border border-neutral-100 rounded-2xl p-4 flex gap-3 items-center shadow-xs">
-                      <img src={prod.image} alt={prod.name} className="w-16 h-16 object-cover rounded-xl shrink-0 bg-neutral-50 border border-neutral-100" />
-                      <div className="min-w-0 flex-1">
-                        <h5 className="font-bold text-xs text-neutral-800 truncate">{prod.name}</h5>
-                        <p className="text-[10px] text-neutral-400 font-mono mt-0.5 truncate">{prod.skinType}</p>
-                        <p className="text-xs font-bold text-[#788F76] mt-1">₨ {prod.price.toLocaleString()}</p>
+                {recommendation.products.length === 0 ? (
+                  <div className="bg-white border border-neutral-100 rounded-2xl p-6 text-center text-xs text-neutral-500">
+                    No products available
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    {recommendation.products.map((prod) => (
+                      <div key={prod.id} className="bg-white border border-neutral-100 rounded-2xl p-4 flex gap-3 items-center shadow-xs">
+                        <img src={prod.image} alt={prod.name} className="w-16 h-16 object-cover rounded-xl shrink-0 bg-neutral-50 border border-neutral-100" />
+                        <div className="min-w-0 flex-1">
+                          <h5 className="font-bold text-xs text-neutral-800 truncate">{prod.name}</h5>
+                          <p className="text-[10px] text-neutral-400 font-mono mt-0.5 truncate">{prod.skinType}</p>
+                          <p className="text-xs font-bold text-[#788F76] mt-1">₨ {prod.price.toLocaleString()}</p>
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {recommendation.products.length > 0 && (
+                <div className="border-t border-neutral-100 pt-6 space-y-3">
+                  <button
+                    onClick={handleAddRoutineToCart}
+                    className="w-full bg-[#788F76] text-[#FAF8F5] hover:bg-[#5E725C] font-semibold py-3 px-6 rounded-xl flex items-center justify-center gap-2 transition-all duration-300 shadow-md hover:scale-[1.01] cursor-pointer"
+                  >
+                    <ShoppingBag className="w-4.5 h-4.5" />
+                    <span>Add Recommended Routine to Cart</span>
+                    <ArrowRight className="w-4 h-4" />
+                  </button>
+                  <p className="text-[10px] text-center text-[#788F76] font-semibold font-mono animate-pulse">
+                    🎁 Flat 10% discount promo code "WELCOME10" will be auto-applied at checkout!
+                  </p>
                 </div>
-              </div>
-
-              {/* Action Buttons */}
-              <div className="border-t border-neutral-100 pt-6 space-y-3">
-                <button
-                  onClick={handleAddRoutineToCart}
-                  className="w-full bg-[#788F76] text-[#FAF8F5] hover:bg-[#5E725C] font-semibold py-3 px-6 rounded-xl flex items-center justify-center gap-2 transition-all duration-300 shadow-md hover:scale-[1.01] cursor-pointer"
-                >
-                  <ShoppingBag className="w-4.5 h-4.5" />
-                  <span>Add Recommended Routine to Cart</span>
-                  <ArrowRight className="w-4 h-4" />
-                </button>
-                <p className="text-[10px] text-center text-[#788F76] font-semibold font-mono animate-pulse">
-                  🎁 Flat 10% discount promo code "WELCOME10" will be auto-applied at checkout!
-                </p>
-              </div>
-
+              )}
             </div>
           )}
         </div>
 
-        {/* Footer info */}
         <div className="bg-[#FAF8F5] border-t border-neutral-100 py-4 px-6 flex items-center justify-between text-[10px] text-neutral-400 font-mono">
           <span className="flex items-center gap-1">
             <ShieldCheck className="w-3.5 h-3.5 text-[#D1A066]" />
@@ -300,7 +328,6 @@ export default function RoutineQuizModal({
           <span>•</span>
           <span>Free Consultation via Helpline</span>
         </div>
-
       </div>
     </div>
   );

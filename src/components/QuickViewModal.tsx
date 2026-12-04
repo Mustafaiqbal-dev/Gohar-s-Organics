@@ -1,6 +1,6 @@
-import React, { useState } from 'react';
-import { X, Star, Heart, ShoppingBag, Check, Shield, AlertCircle, Info } from 'lucide-react';
-import { Product } from '../types';
+import React, { useState, useEffect } from 'react';
+import { X, Star, Heart, ShoppingBag, Check, Shield, Info } from 'lucide-react';
+import { Product, Review } from '../types';
 
 interface QuickViewModalProps {
   product: Product;
@@ -19,9 +19,27 @@ export default function QuickViewModal({
 }: QuickViewModalProps) {
   const [quantity, setQuantity] = useState(1);
   const [addedMessage, setAddedMessage] = useState(false);
+  const [productReviews, setProductReviews] = useState<Review[]>([]);
   const isOutOfStock = product.stock <= 0;
 
-  const discountPercent = product.originalPrice
+  useEffect(() => {
+    setQuantity(1);
+    setAddedMessage(false);
+    let cancelled = false;
+    fetch(`/api/products/${encodeURIComponent(product.id)}/reviews`)
+      .then((res) => (res.ok ? res.json() : []))
+      .then((data) => {
+        if (!cancelled && Array.isArray(data)) setProductReviews(data);
+      })
+      .catch(() => {
+        if (!cancelled) setProductReviews([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [product.id]);
+
+  const discountPercent = product.originalPrice && product.originalPrice > 0
     ? Math.round(((product.originalPrice - product.price) / product.originalPrice) * 100)
     : 0;
 
@@ -132,9 +150,9 @@ export default function QuickViewModal({
             {/* Price section */}
             <div className="flex items-center gap-3">
               <span className="text-2xl font-bold text-[#788F76]">₨ {product.price.toLocaleString()}</span>
-              {product.originalPrice && (
+              {Boolean(product.originalPrice && product.originalPrice > 0) && (
                 <span className="text-sm text-neutral-400 line-through">
-                  ₨ {product.originalPrice.toLocaleString()}
+                  ₨ {product.originalPrice!.toLocaleString()}
                 </span>
               )}
             </div>
@@ -151,7 +169,7 @@ export default function QuickViewModal({
                 Key Benefits:
               </h4>
               <ul className="grid grid-cols-1 gap-1 pl-1">
-                {product.details.map((detail, idx) => (
+                {(product.details || []).map((detail, idx) => (
                   <li key={idx} className="text-xs text-neutral-600 flex items-start gap-1.5">
                     <span className="text-[#788F76] font-bold mt-0.5">•</span>
                     <span>{detail}</span>
@@ -159,6 +177,30 @@ export default function QuickViewModal({
                 ))}
               </ul>
             </div>
+
+            {productReviews.length > 0 && (
+              <div className="bg-white p-3 rounded-xl border border-neutral-100 space-y-2">
+                <h4 className="text-[11px] font-bold text-neutral-700 uppercase font-mono tracking-wider">
+                  Customer Reviews ({productReviews.length})
+                </h4>
+                <div className="space-y-2 max-h-28 overflow-y-auto pr-1">
+                  {productReviews.slice(0, 3).map((rev) => (
+                    <div key={rev.id} className="text-[11px] text-neutral-600 border-b border-neutral-50 last:border-0 pb-1.5 last:pb-0">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-neutral-800">
+                          {rev.name}
+                          {rev.verified && (
+                            <span className="ml-1.5 text-[9px] text-[#788F76] font-mono uppercase">Verified</span>
+                          )}
+                        </span>
+                        <span className="text-[#D1A066] font-mono">{rev.rating}★</span>
+                      </div>
+                      <p className="italic text-neutral-500 line-clamp-2 mt-0.5">"{rev.text}"</p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {/* Active Formulation */}
             <div className="bg-[#FAF8F5] p-3 rounded-xl border border-neutral-100 space-y-1">

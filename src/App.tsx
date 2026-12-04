@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   Star,
@@ -24,11 +24,13 @@ import {
   TrendingUp,
   X,
   CreditCard,
-  ChevronRight
+  ChevronRight,
+  RefreshCw,
+  AlertCircle
 } from 'lucide-react';
 
-import { Product, Review, CartItem, Order } from './types';
-import { PRODUCTS, REVIEWS, PAKISTAN_CITIES } from './data';
+import { Category, Product, Review, CartItem, Order } from './types';
+import { PAKISTAN_CITIES } from './data';
 import Header from './components/Header';
 import Footer from './components/Footer';
 import QuickViewModal from './components/QuickViewModal';
@@ -44,6 +46,9 @@ export default function App() {
   // State variables
   const [activeTab, setActiveTab] = useState<string>('home');
   const [products, setProducts] = useState<Product[]>([]);
+  const [productsLoading, setProductsLoading] = useState<boolean>(true);
+  const [productsError, setProductsError] = useState<string>('');
+  const [categories, setCategories] = useState<Category[]>([]);
   const [currentUser, setCurrentUser] = useState<any>(null);
   const [token, setToken] = useState<string | null>(null);
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
@@ -95,39 +100,100 @@ export default function App() {
   const [trackingResult, setTrackingResult] = useState<any | null>(null);
   const [trackingError, setTrackingError] = useState('');
   const [openFaq, setOpenFaq] = useState<number | null>(null);
+  const [contactSubmitted, setContactSubmitted] = useState(false);
+  const [contactSubmitting, setContactSubmitting] = useState(false);
+  const [contactError, setContactError] = useState('');
 
-  // Dynamic products list fetching
+  // Dynamic products, categories, and reviews fetching (never fall back to hard-coded PRODUCTS)
   const fetchProducts = async () => {
+    setProductsLoading(true);
+    setProductsError('');
     try {
       const res = await fetch('/api/products');
-      if (res.ok) {
-        const data = await res.json();
-        setProducts(data);
-      } else {
-        setProducts(PRODUCTS);
+      if (!res.ok) {
+        throw new Error("Couldn't load products. Please refresh.");
       }
-    } catch (err) {
-      setProducts(PRODUCTS);
+      const data = await res.json();
+      if (!Array.isArray(data)) {
+        throw new Error("Couldn't load products. Please refresh.");
+      }
+      setProducts(data.filter((p: Product) => p.status !== 'draft'));
+    } catch {
+      setProducts([]);
+      setProductsError("Couldn't load products. Please refresh.");
+    } finally {
+      setProductsLoading(false);
     }
   };
 
-  // Load reviews & database sessions on initial render
+  const fetchCategories = async () => {
+    try {
+      const res = await fetch('/api/categories');
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data)) setCategories(data);
+      }
+    } catch {
+      // Categories remain empty if offline; shop shows All Formulations.
+    }
+  };
+
+  const fetchReviews = async () => {
+    try {
+      const res = await fetch('/api/reviews');
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data)) setReviews(data);
+      }
+    } catch {
+      // Keep current reviews state if fetch fails.
+    }
+  };
+
+  // Load reviews, categories, products & verify saved session on initial render
   useEffect(() => {
-    setReviews(REVIEWS);
     fetchProducts();
+    fetchCategories();
+    fetchReviews();
 
     const savedToken = localStorage.getItem('gohar_token');
-    const savedUser = localStorage.getItem('gohar_user');
-    if (savedToken && savedUser) {
-      setToken(savedToken);
-      const parsedUser = JSON.parse(savedUser);
-      setCurrentUser(parsedUser);
-      
-      setCheckoutName(parsedUser.name || '');
-      setCheckoutEmail(parsedUser.email || '');
-      setCheckoutPhone(parsedUser.phone || '');
-      setCheckoutAddress(parsedUser.address || '');
-      setCheckoutCity(parsedUser.city || PAKISTAN_CITIES[0]);
+    const savedUserRaw = localStorage.getItem('gohar_user');
+    if (savedToken && savedUserRaw) {
+      try {
+        const parsedUser = JSON.parse(savedUserRaw);
+        setToken(savedToken);
+        setCurrentUser(parsedUser);
+
+        setCheckoutName(parsedUser.name || '');
+        setCheckoutEmail(parsedUser.email || '');
+        setCheckoutPhone(parsedUser.phone || '');
+        setCheckoutAddress(parsedUser.address || '');
+        setCheckoutCity(parsedUser.city || PAKISTAN_CITIES[0]);
+
+        fetch('/api/auth/me', {
+          headers: { Authorization: `Bearer ${savedToken}` }
+        })
+          .then(async (res) => {
+            if (res.status === 401 || res.status === 404) {
+              localStorage.removeItem('gohar_token');
+              localStorage.removeItem('gohar_user');
+              setToken(null);
+              setCurrentUser(null);
+              return;
+            }
+            if (res.ok) {
+              const freshUser = await res.json();
+              setCurrentUser(freshUser);
+              localStorage.setItem('gohar_user', JSON.stringify(freshUser));
+            }
+          })
+          .catch(() => {
+            // Keep cached user on transient network failure.
+          });
+      } catch {
+        localStorage.removeItem('gohar_token');
+        localStorage.removeItem('gohar_user');
+      }
     }
   }, []);
 
@@ -140,16 +206,16 @@ export default function App() {
     localStorage.setItem('gohar_favorites', JSON.stringify(favorites));
   }, [favorites]);
 
-  // Reconcile a persisted cart with the latest catalog (price/stock changes)
+  // Reconcile a persisted cart with the latest catalog (including deletions/drafts/out-of-stock)
   useEffect(() => {
-    if (products.length === 0) return;
+    if (productsLoading || productsError) return;
     setCart((prev) => {
+      if (prev.length === 0) return prev;
       let changed = false;
       const next = prev
         .map((item) => {
           const latest = products.find((p) => p.id === item.product.id);
-          if (!latest) return item;
-          if (latest.stock <= 0) {
+          if (!latest || latest.status === 'draft' || latest.stock <= 0) {
             changed = true;
             return null;
           }
@@ -157,6 +223,8 @@ export default function App() {
           if (
             latest.price !== item.product.price ||
             latest.stock !== item.product.stock ||
+            latest.name !== item.product.name ||
+            latest.image !== item.product.image ||
             quantity !== item.quantity
           ) {
             changed = true;
@@ -167,7 +235,7 @@ export default function App() {
         .filter((item): item is CartItem => item !== null);
       return changed ? next : prev;
     });
-  }, [products]);
+  }, [products, productsLoading, productsError]);
 
   const openAuthModal = (portal: AuthPortal = 'customer') => {
     setAuthInitialMode(portal);
@@ -252,6 +320,7 @@ export default function App() {
   // Trigger checkout phase
   const handleInitiateCheckout = (discountCode: string) => {
     setIsCartOpen(false);
+    checkoutIdempotencyKeyRef.current = crypto.randomUUID();
 
     if (!currentUser) {
       setPendingCheckout({ discountCode });
@@ -265,9 +334,11 @@ export default function App() {
 
   // Submit complete order
   const [placingOrder, setPlacingOrder] = useState(false);
+  const checkoutIdempotencyKeyRef = useRef('');
 
   const handlePlaceOrder = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (placingOrder) return;
     if (cart.length === 0) {
       alert('Your cart is empty. Add a product before checking out.');
       return;
@@ -288,7 +359,8 @@ export default function App() {
       address: checkoutAddress,
       city: checkoutCity,
       discountCode: checkoutBreakdown.discountCode || undefined,
-      items: cart.map((item) => ({ id: item.product.id, quantity: item.quantity }))
+      items: cart.map((item) => ({ id: item.product.id, quantity: item.quantity })),
+      idempotencyKey: checkoutIdempotencyKeyRef.current
     };
 
     try {
@@ -328,18 +400,36 @@ export default function App() {
     }
   };
 
-  // Handle addition of reviews
-  const handleAddReview = (newReviewData: { name: string; rating: number; text: string; productName: string }) => {
-    const freshReview: Review = {
-      id: `rev-${Date.now()}`,
-      name: newReviewData.name,
-      rating: newReviewData.rating,
-      text: newReviewData.text,
-      date: new Date().toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' }),
-      verified: true,
-      productName: newReviewData.productName
-    };
-    setReviews([freshReview, ...reviews]);
+  // Handle addition of reviews (persisted via backend; verified badge determined server-side)
+  const handleAddReview = async (newReviewData: {
+    productId: string;
+    productName: string;
+    name: string;
+    rating: number;
+    text: string;
+  }) => {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
+    }
+
+    const res = await fetch(`/api/products/${encodeURIComponent(newReviewData.productId)}/reviews`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        name: newReviewData.name,
+        rating: newReviewData.rating,
+        text: newReviewData.text
+      })
+    });
+
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data?.error || 'Could not save review.');
+    }
+
+    setReviews((prev) => [data, ...prev]);
+    fetchProducts();
   };
 
   // Shipment tracking handler
@@ -349,7 +439,7 @@ export default function App() {
 
     const tid = trackingId.trim().toUpperCase();
     if (!tid) {
-      setTrackingError('Please enter a valid Order Reference ID!');
+      setTrackingError('Please enter a valid tracking code.');
       return;
     }
 
@@ -361,13 +451,16 @@ export default function App() {
       }
       const order = await res.json();
       
-      const stepNum = order.status === 'delivered' ? 5 :
-                     order.status === 'shipped' ? 4 :
-                     order.status === 'processing' ? 2 : 1;
+      const stepNum = order.orderStatus === 'delivered' ? 5 :
+                     order.orderStatus === 'shipped' ? 4 :
+                     order.orderStatus === 'processing' ? 2 : 1;
 
       setTrackingResult({
-        currentHub: stepNum >= 3 ? `${order.city} Hub` : 'Karachi Processing Center',
-        estArrival: stepNum === 5 ? 'Delivered Successfully' : '2-4 working days',
+        trackingCode: order.trackingCode,
+        itemCount: order.itemCount,
+        lastUpdateDate: order.lastUpdateDate,
+        currentHub: stepNum >= 3 ? `${order.city} area` : 'Karachi Processing Center',
+        estArrival: order.estimatedDeliveryWindow,
         step: stepNum,
         city: order.city
       });
@@ -428,19 +521,31 @@ export default function App() {
     hygiene: ['hygiene', 'self-care', 'portable']
   };
 
-  // Filters for Shop page
-  const filteredProducts = (products.length > 0 ? products : PRODUCTS).filter((product) => {
-    const matchesCategory = activeCategory === 'all' || product.category === activeCategory;
+  // Filters for Shop page (DB products only — no fallback to hard-coded PRODUCTS)
+  const activeCatalogProducts = products.filter((p) => p.status !== 'draft');
+  const featuredProducts = activeCatalogProducts.filter((p) => p.isFeatured);
+  const promoProduct = activeCatalogProducts.find((p) => p.id === 'mini-heart-soaps');
+
+  const filteredProducts = activeCatalogProducts.filter((product) => {
+    const matchesCategory =
+      activeCategory === 'all' || product.category.toLowerCase() === activeCategory.toLowerCase();
     const concern = product.concern?.toLowerCase() || '';
     const matchesConcern =
       selectedSkinConcern === 'all' ||
       (CONCERN_KEYWORDS[selectedSkinConcern] || []).some((keyword) => concern.includes(keyword));
     const matchesFavorite = !showOnlyFavorites || favorites.includes(product.id);
-    const matchesSearch = product.name.toLowerCase().includes(searchQuery.toLowerCase()) || 
+    const matchesSearch = product.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
                           product.tagline?.toLowerCase().includes(searchQuery.toLowerCase()) ||
                           product.description.toLowerCase().includes(searchQuery.toLowerCase());
     return matchesCategory && matchesConcern && matchesFavorite && matchesSearch;
   });
+
+  const totalReviews = reviews.length;
+  const averageRating = totalReviews > 0
+    ? (reviews.reduce((sum, r) => sum + Number(r.rating || 0), 0) / totalReviews).toFixed(1)
+    : '0.0';
+  const getRatingPercent = (star: number) =>
+    totalReviews > 0 ? Math.round((reviews.filter((r) => r.rating === star).length / totalReviews) * 100) : 0;
 
   return (
     <div className="min-h-screen bg-[#FAF8F5] text-[#2D332D] font-sans antialiased flex flex-col justify-between">
@@ -726,92 +831,131 @@ export default function App() {
                     </button>
                   </div>
 
-                  {/* Curated Product Cards with Premium Shadows, Hover Lifts, and Visual Spacing */}
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-8">
-                    {(products.length > 0 ? products : PRODUCTS).filter(p => p.isFeatured).slice(0, 3).map((product) => {
-                      const isProductInFav = favorites.includes(product.id);
-                      return (
-                        <div
-                          key={product.id}
-                          className="bg-white rounded-2xl overflow-hidden border border-neutral-100/60 shadow-xs hover:shadow-xl hover:scale-[1.02] transition-all duration-300 flex flex-col justify-between group"
-                        >
-                          {/* Image Container with Hover Scale */}
-                          <div className="relative h-64 bg-[#FAF8F5] overflow-hidden shrink-0">
-                            <img
-                              src={product.image}
-                              alt={product.name}
-                              className="w-full h-full object-cover transition-transform duration-700 group-hover:scale-105"
-                              referrerPolicy="no-referrer"
-                            />
-                            {product.badge && (
-                              <span className="absolute top-4 left-4 bg-[#788F76] text-[#FAF8F5] text-[9px] font-bold tracking-widest uppercase px-2.5 py-1 rounded shadow-xs font-mono">
-                                {product.badge}
-                              </span>
-                            )}
-                            
-                            {/* Favorite Button Overlay */}
-                            <button
-                              id={`fav-btn-${product.id}`}
-                              onClick={() => handleToggleFavorite(product.id)}
-                              className="absolute top-4 right-4 p-2 bg-white/95 text-neutral-400 hover:text-red-500 rounded-full shadow-md hover:scale-105 transition-all cursor-pointer z-10"
-                              title={isProductInFav ? "Remove from Wishlist" : "Add to Wishlist"}
-                            >
-                              <Heart className={`w-4 h-4 ${isProductInFav ? 'fill-red-500 text-red-500' : ''}`} />
-                            </button>
-
-                            {/* Hover Quick View Button */}
-                            <div className="absolute inset-0 bg-black/15 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
-                              <button
-                                id={`quickview-btn-${product.id}`}
-                                onClick={() => setSelectedProduct(product)}
-                                className="bg-[#FAF8F5] text-neutral-800 hover:bg-[#788F76] hover:text-[#FAF8F5] text-xs font-bold px-5 py-3 rounded-xl shadow-lg flex items-center gap-2 transition-all transform translate-y-3 group-hover:translate-y-0 cursor-pointer"
-                              >
-                                <Eye className="w-4 h-4" />
-                                <span>Quick View</span>
-                              </button>
-                            </div>
-                          </div>
-
-                          {/* Product Card Details */}
-                          <div className="p-6 flex-1 flex flex-col justify-between space-y-4">
-                            <div className="space-y-2 text-left">
-                              <div className="flex justify-between items-center">
-                                <span className="text-[9px] font-mono text-neutral-400 uppercase tracking-widest font-bold">{product.category}</span>
-                                <div className="flex items-center gap-1 text-[#D1A066]">
-                                  <Star className="w-3.5 h-3.5 fill-current" />
-                                  <span className="text-xs font-bold text-neutral-700">{product.rating}</span>
-                                </div>
-                              </div>
-                              <h3 className="font-serif text-lg text-neutral-800 group-hover:text-[#788F76] transition-colors leading-tight">
-                                {product.name}
-                              </h3>
-                              <p className="text-xs text-neutral-500 line-clamp-2 leading-relaxed font-light">
-                                {product.description}
-                              </p>
-                            </div>
-
-                            {/* Purchase Trigger Block */}
-                            <div className="flex items-center justify-between pt-4 border-t border-neutral-100">
-                              <div className="flex flex-col text-left">
-                                <span className="text-base font-bold text-[#788F76]">₨ {product.price.toLocaleString()}</span>
-                                {product.originalPrice && (
-                                  <span className="text-[11px] text-neutral-400 line-through font-mono">₨ {product.originalPrice.toLocaleString()}</span>
-                                )}
-                              </div>
-                              <button
-                                id={`featured-add-cart-btn-${product.id}`}
-                                onClick={() => handleAddToCart(product, 1)}
-                                className="bg-[#788F76]/10 text-[#788F76] hover:bg-[#788F76] hover:text-white text-xs font-bold px-4 py-2 rounded-xl flex items-center gap-1.5 transition-all cursor-pointer"
-                              >
-                                <ShoppingBag className="w-3.5 h-3.5" />
-                                <span>Add to Cart</span>
-                              </button>
-                            </div>
-                          </div>
+                  {/* Curated Product Cards (Loading / Error / Empty / DB Products) */}
+                  {productsLoading ? (
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-8">
+                      {[0, 1, 2].map((idx) => (
+                        <div key={idx} className="bg-white rounded-2xl overflow-hidden border border-neutral-100 p-6 space-y-4 animate-pulse">
+                          <div className="h-56 bg-neutral-100 rounded-xl" />
+                          <div className="h-4 bg-neutral-100 rounded w-1/3" />
+                          <div className="h-5 bg-neutral-100 rounded w-2/3" />
+                          <div className="h-10 bg-neutral-100 rounded w-full" />
                         </div>
-                      );
-                    })}
-                  </div>
+                      ))}
+                    </div>
+                  ) : productsError ? (
+                    <div className="bg-white rounded-3xl border border-red-100 p-10 text-center space-y-4">
+                      <AlertCircle className="w-8 h-8 text-red-500 mx-auto" />
+                      <p className="text-sm font-semibold text-neutral-800">{productsError}</p>
+                      <button
+                        id="featured-retry-btn"
+                        onClick={fetchProducts}
+                        className="bg-[#788F76] text-white hover:bg-[#5E725C] text-xs font-semibold px-6 py-2.5 rounded-xl inline-flex items-center gap-2 cursor-pointer transition-colors"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Retry</span>
+                      </button>
+                    </div>
+                  ) : activeCatalogProducts.length === 0 ? (
+                    <div className="bg-white rounded-3xl border border-neutral-100 p-10 text-center text-xs text-neutral-500">
+                      No products available yet.
+                    </div>
+                  ) : featuredProducts.length === 0 ? (
+                    <div className="bg-white rounded-3xl border border-neutral-100 p-10 text-center text-xs text-neutral-500">
+                      No featured products available yet.
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-8">
+                      {featuredProducts.map((product) => {
+                        const isProductInFav = favorites.includes(product.id);
+                        return (
+                          <div
+                            key={product.id}
+                            className="bg-white rounded-2xl overflow-hidden border border-neutral-100/60 shadow-xs hover:shadow-xl hover:scale-[1.02] transition-all duration-300 flex flex-col justify-between group"
+                          >
+                            {/* Image Container with Hover Scale */}
+                            <div className="relative h-64 bg-[#FAF8F5] overflow-hidden shrink-0">
+                              <img
+                                src={product.image}
+                                alt={product.name}
+                                className="w-full h-full object-cover transition-transform duration-700 group-hover:scale-105"
+                                referrerPolicy="no-referrer"
+                              />
+                              {product.badge && (
+                                <span className="absolute top-4 left-4 bg-[#788F76] text-[#FAF8F5] text-[9px] font-bold tracking-widest uppercase px-2.5 py-1 rounded shadow-xs font-mono">
+                                  {product.badge}
+                                </span>
+                              )}
+
+                              {/* Favorite Button Overlay */}
+                              <button
+                                id={`fav-btn-${product.id}`}
+                                onClick={() => handleToggleFavorite(product.id)}
+                                className="absolute top-4 right-4 p-2 bg-white/95 text-neutral-400 hover:text-red-500 rounded-full shadow-md hover:scale-105 transition-all cursor-pointer z-10"
+                                title={isProductInFav ? "Remove from Wishlist" : "Add to Wishlist"}
+                              >
+                                <Heart className={`w-4 h-4 ${isProductInFav ? 'fill-red-500 text-red-500' : ''}`} />
+                              </button>
+
+                              {/* Hover Quick View Button */}
+                              <div className="absolute inset-0 bg-black/15 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
+                                <button
+                                  id={`quickview-btn-${product.id}`}
+                                  onClick={() => setSelectedProduct(product)}
+                                  className="bg-[#FAF8F5] text-neutral-800 hover:bg-[#788F76] hover:text-[#FAF8F5] text-xs font-bold px-5 py-3 rounded-xl shadow-lg flex items-center gap-2 transition-all transform translate-y-3 group-hover:translate-y-0 cursor-pointer"
+                                >
+                                  <Eye className="w-4 h-4" />
+                                  <span>Quick View</span>
+                                </button>
+                              </div>
+                            </div>
+
+                            {/* Product Card Details */}
+                            <div className="p-6 flex-1 flex flex-col justify-between space-y-4">
+                              <div className="space-y-2 text-left">
+                                <div className="flex justify-between items-center">
+                                  <span className="text-[9px] font-mono text-neutral-400 uppercase tracking-widest font-bold">{product.category}</span>
+                                  <div className="flex items-center gap-1 text-[#D1A066]">
+                                    <Star className="w-3.5 h-3.5 fill-current" />
+                                    <span className="text-xs font-bold text-neutral-700">{product.rating}</span>
+                                  </div>
+                                </div>
+                                <h3 className="font-serif text-lg text-neutral-800 group-hover:text-[#788F76] transition-colors leading-tight">
+                                  {product.name}
+                                </h3>
+                                <p className="text-xs text-neutral-500 line-clamp-2 leading-relaxed font-light">
+                                  {product.description}
+                                </p>
+                              </div>
+
+                              {/* Purchase Trigger Block */}
+                              <div className="flex items-center justify-between pt-4 border-t border-neutral-100">
+                                <div className="flex flex-col text-left">
+                                  <span className="text-base font-bold text-[#788F76]">₨ {product.price.toLocaleString()}</span>
+                                  {Boolean(product.originalPrice && product.originalPrice > 0) && (
+                                    <span className="text-[11px] text-neutral-400 line-through font-mono">₨ {product.originalPrice!.toLocaleString()}</span>
+                                  )}
+                                </div>
+                                <button
+                                  id={`featured-add-cart-btn-${product.id}`}
+                                  onClick={() => handleAddToCart(product, 1)}
+                                  disabled={product.stock <= 0}
+                                  className={`text-xs font-bold px-4 py-2 rounded-xl flex items-center gap-1.5 transition-all ${
+                                    product.stock <= 0
+                                      ? 'bg-neutral-100 text-neutral-400 cursor-not-allowed'
+                                      : 'bg-[#788F76]/10 text-[#788F76] hover:bg-[#788F76] hover:text-white cursor-pointer'
+                                  }`}
+                                >
+                                  <ShoppingBag className="w-3.5 h-3.5" />
+                                  <span>{product.stock <= 0 ? 'Sold Out' : 'Add to Cart'}</span>
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </section>
 
                 {/* Interactive Botanical Apothecary / Ingredients Grid */}
@@ -951,54 +1095,46 @@ export default function App() {
                     </p>
                   </div>
 
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-8">
-                    
-                    <div className="bg-white p-6 rounded-3xl border border-neutral-100/60 shadow-xs text-left space-y-4 flex flex-col justify-between">
-                      <p className="text-xs md:text-sm text-neutral-600 leading-relaxed italic font-light">
-                        "Mera Hydra-Glow Serum experience buhut hi amazing raha! It is extremely lightweight and literally gave my face a plump look in just 10 days."
-                      </p>
-                      <div className="flex items-center gap-3 pt-3 border-t border-neutral-50">
-                        <div className="w-10 h-10 bg-[#788F76]/10 text-[#788F76] font-bold rounded-full flex items-center justify-center text-xs">
-                          AK
-                        </div>
-                        <div className="text-left text-xs">
-                          <strong className="block text-neutral-800">Aisha Khan</strong>
-                          <span className="text-[10px] text-neutral-400 font-mono">Karachi • Verified Client 🌸</span>
-                        </div>
-                      </div>
+                  {reviews.length === 0 ? (
+                    <div className="bg-white p-8 rounded-3xl border border-neutral-100/60 shadow-xs text-center space-y-3">
+                      <p className="text-xs text-neutral-500">No customer reviews yet. Be the first to share your skincare journey!</p>
+                      <button
+                        onClick={() => setActiveTab('reviews')}
+                        className="text-xs font-bold text-[#788F76] hover:underline cursor-pointer"
+                      >
+                        Write a Review
+                      </button>
                     </div>
-
-                    <div className="bg-white p-6 rounded-3xl border border-neutral-100/60 shadow-xs text-left space-y-4 flex flex-col justify-between">
-                      <p className="text-xs md:text-sm text-neutral-600 leading-relaxed italic font-light">
-                        "Dekh Behan! Agar acne se pareshan ho, to this Acne soap is a literal life-saver. My oily skin feels clean but not tight. Truly natural skincare."
-                      </p>
-                      <div className="flex items-center gap-3 pt-3 border-t border-neutral-50">
-                        <div className="w-10 h-10 bg-[#788F76]/10 text-[#788F76] font-bold rounded-full flex items-center justify-center text-xs">
-                          ZF
-                        </div>
-                        <div className="text-left text-xs">
-                          <strong className="block text-neutral-800">Zainab Fatima</strong>
-                          <span className="text-[10px] text-neutral-400 font-mono">Lahore • Verified Client 🌸</span>
-                        </div>
-                      </div>
+                  ) : (
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-8">
+                      {reviews.slice(0, 3).map((rev) => {
+                        const initials = rev.name
+                          .split(' ')
+                          .map((part) => part[0])
+                          .join('')
+                          .substring(0, 2)
+                          .toUpperCase() || 'GO';
+                        return (
+                          <div key={rev.id} className="bg-white p-6 rounded-3xl border border-neutral-100/60 shadow-xs text-left space-y-4 flex flex-col justify-between">
+                            <p className="text-xs md:text-sm text-neutral-600 leading-relaxed italic font-light">
+                              "{rev.text}"
+                            </p>
+                            <div className="flex items-center gap-3 pt-3 border-t border-neutral-50">
+                              <div className="w-10 h-10 bg-[#788F76]/10 text-[#788F76] font-bold rounded-full flex items-center justify-center text-xs">
+                                {initials}
+                              </div>
+                              <div className="text-left text-xs">
+                                <strong className="block text-neutral-800">{rev.name}</strong>
+                                <span className="text-[10px] text-neutral-400 font-mono">
+                                  {rev.productName} {rev.verified ? '• Verified purchaser 🌸' : ''}
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
-
-                    <div className="bg-white p-6 rounded-3xl border border-neutral-100/60 shadow-xs text-left space-y-4 flex flex-col justify-between">
-                      <p className="text-xs md:text-sm text-neutral-600 leading-relaxed italic font-light">
-                        "Root Revival Hair Oil is magic! My hair fall has stopped by almost 80%. Scalp and roots feel stronger, and the scent is therapeutic."
-                      </p>
-                      <div className="flex items-center gap-3 pt-3 border-t border-neutral-50">
-                        <div className="w-10 h-10 bg-[#788F76]/10 text-[#788F76] font-bold rounded-full flex items-center justify-center text-xs">
-                          MJ
-                        </div>
-                        <div className="text-left text-xs">
-                          <strong className="block text-neutral-800">Mariam Jameel</strong>
-                          <span className="text-[10px] text-neutral-400 font-mono">Islamabad • Verified Client 🌸</span>
-                        </div>
-                      </div>
-                    </div>
-
-                  </div>
+                  )}
                 </section>
 
                 {/* Community Instagram Bento Grid */}
@@ -1006,7 +1142,7 @@ export default function App() {
                   <div className="max-w-7xl mx-auto space-y-12">
                     <div className="text-center max-w-xl mx-auto space-y-2">
                       <span className="text-[10px] font-mono uppercase tracking-[0.25em] text-[#788F76] font-bold">
-                        Follow @gohars_organics
+                        Follow @gohars_organic
                       </span>
                       <h2 className="text-3xl font-serif text-[#2D332D]">
                         Skincare on Instagram
@@ -1127,18 +1263,27 @@ export default function App() {
                     <div className="flex flex-wrap items-center gap-6 pt-2">
                         <div className="text-left">
                           <span className="text-xs text-neutral-400 font-mono block">Promo Price:</span>
-                          <span className="text-2xl font-bold text-[#788F76]">₨ 650 <span className="text-xs text-neutral-500 line-through font-normal">₨ 900</span></span>
+                          <span className="text-2xl font-bold text-[#788F76]">
+                            ₨ {(promoProduct?.price ?? 650).toLocaleString()}{' '}
+                            {Boolean(promoProduct?.originalPrice && promoProduct.originalPrice > 0) && (
+                              <span className="text-xs text-neutral-500 line-through font-normal">
+                                ₨ {promoProduct!.originalPrice!.toLocaleString()}
+                              </span>
+                            )}
+                          </span>
                         </div>
                         <button
                           id="promo-add-cart-btn"
+                          disabled={!promoProduct || promoProduct.stock <= 0 || productsLoading || Boolean(productsError)}
                           onClick={() => {
-                            const heartProd = (products.length > 0 ? products : PRODUCTS).find(p => p.id === 'mini-heart-soaps');
-                            if (heartProd) handleAddToCart(heartProd, 1);
+                            if (promoProduct) handleAddToCart(promoProduct, 1);
                           }}
-                          className="bg-[#D1A066] text-[#1E251E] hover:bg-[#C18E54] hover:text-white font-semibold px-6 py-3.5 rounded-xl flex items-center gap-2 transition-colors cursor-pointer text-xs uppercase tracking-wider font-mono shadow-md"
+                          className="bg-[#D1A066] text-[#1E251E] hover:bg-[#C18E54] hover:text-white disabled:opacity-50 disabled:cursor-not-allowed font-semibold px-6 py-3.5 rounded-xl flex items-center gap-2 transition-colors cursor-pointer text-xs uppercase tracking-wider font-mono shadow-md"
                         >
                           <ShoppingBag className="w-4 h-4" />
-                          <span>Add Soaps to Cart</span>
+                          <span>
+                            {!promoProduct || promoProduct.stock <= 0 ? 'Currently Unavailable' : 'Add Soaps to Cart'}
+                          </span>
                         </button>
                       </div>
                     </div>
@@ -1177,29 +1322,26 @@ export default function App() {
                 {/* Filter and search panel */}
                 <div className="bg-white rounded-2xl border border-neutral-100 p-5 flex flex-col md:flex-row justify-between items-stretch md:items-center gap-4 shadow-xs">
                   
-                  {/* Category Filtering Tabs */}
+                  {/* Category Filtering Tabs (loaded from DB API) */}
                   <div className="flex flex-wrap items-center gap-2">
                     {[
-                      { id: 'all', label: 'All Formulations' },
-                      { id: 'serum', label: 'Serums' },
-                      { id: 'soap', label: 'Soaps & Cleansers' },
-                      { id: 'hair', label: 'Hair Care' },
-                      { id: 'gifts', label: 'Special Releases' }
+                      { id: 'all', name: 'All Formulations', slug: 'all' },
+                      ...categories
                     ].map((cat) => (
                       <button
-                        key={cat.id}
-                        id={`cat-btn-${cat.id}`}
+                        key={cat.slug}
+                        id={`cat-btn-${cat.slug}`}
                         onClick={() => {
-                          setActiveCategory(cat.id);
+                          setActiveCategory(cat.slug);
                           setShowOnlyFavorites(false);
                         }}
                         className={`px-4 py-2 rounded-lg text-xs font-semibold tracking-wide transition-all cursor-pointer ${
-                          activeCategory === cat.id && !showOnlyFavorites
+                          activeCategory === cat.slug && !showOnlyFavorites
                             ? 'bg-[#788F76] text-[#FAF8F5] shadow-xs'
                             : 'bg-[#FAF8F5] text-neutral-600 hover:bg-neutral-100 hover:text-neutral-900'
                         }`}
                       >
-                        {cat.label}
+                        {cat.name}
                       </button>
                     ))}
 
@@ -1278,7 +1420,7 @@ export default function App() {
                 {/* Catalog Counts */}
                 <div className="flex justify-between items-center text-xs text-neutral-500">
                   <span>
-                    Showing {filteredProducts.length} of {(products.length > 0 ? products : PRODUCTS).length} natural skincare products
+                    Showing {filteredProducts.length} of {activeCatalogProducts.length} natural skincare products
                   </span>
                   {(showOnlyFavorites || activeCategory !== 'all' || selectedSkinConcern !== 'all' || searchQuery) && (
                     <button
@@ -1296,9 +1438,36 @@ export default function App() {
                   )}
                 </div>
 
-                {/* Products Grid */}
+                {/* Products Grid (4 states: Loading / Error / Empty / Products) */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-8">
-                  {filteredProducts.length === 0 ? (
+                  {productsLoading ? (
+                    [0, 1, 2, 3].map((idx) => (
+                      <div key={idx} className="bg-white rounded-2xl overflow-hidden border border-neutral-100 p-4 space-y-4 animate-pulse">
+                        <div className="aspect-square bg-neutral-100 rounded-xl" />
+                        <div className="h-3 bg-neutral-100 rounded w-1/3" />
+                        <div className="h-4 bg-neutral-100 rounded w-3/4" />
+                        <div className="h-8 bg-neutral-100 rounded w-full" />
+                      </div>
+                    ))
+                  ) : productsError ? (
+                    <div className="col-span-full py-16 flex flex-col items-center justify-center text-center space-y-4 bg-white rounded-3xl border border-red-100">
+                      <AlertCircle className="w-8 h-8 text-red-500" />
+                      <p className="font-bold text-neutral-800 text-sm">{productsError}</p>
+                      <button
+                        id="shop-retry-btn"
+                        onClick={fetchProducts}
+                        className="bg-[#788F76] text-white hover:bg-[#5E725C] text-xs font-semibold px-6 py-2.5 rounded-lg transition-colors cursor-pointer inline-flex items-center gap-2"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Retry</span>
+                      </button>
+                    </div>
+                  ) : activeCatalogProducts.length === 0 ? (
+                    <div className="col-span-full py-16 flex flex-col items-center justify-center text-center space-y-3 bg-white rounded-3xl border border-neutral-100">
+                      <h4 className="font-bold text-neutral-700">No products available yet.</h4>
+                      <p className="text-xs text-neutral-400">Check back soon as we handcraft our next organic batch.</p>
+                    </div>
+                  ) : filteredProducts.length === 0 ? (
                     <div className="col-span-full py-16 flex flex-col items-center justify-center text-center space-y-4 bg-white rounded-3xl border border-neutral-100">
                       <div className="w-14 h-14 bg-neutral-50 rounded-full flex items-center justify-center text-neutral-400">
                         <Filter className="w-6 h-6" />
@@ -1323,7 +1492,7 @@ export default function App() {
                   ) : (
                     filteredProducts.map((product) => {
                       const isProductInFav = favorites.includes(product.id);
-                      const discountPercent = product.originalPrice
+                      const discountPercent = product.originalPrice && product.originalPrice > 0
                         ? Math.round(((product.originalPrice - product.price) / product.originalPrice) * 100)
                         : 0;
                       return (
@@ -1398,8 +1567,8 @@ export default function App() {
                             <div className="flex items-center justify-between pt-2 border-t border-neutral-50">
                               <div className="flex flex-col">
                                 <span className="text-sm font-bold text-[#788F76]">₨ {product.price.toLocaleString()}</span>
-                                {product.originalPrice && (
-                                  <span className="text-[10px] text-neutral-400 line-through">₨ {product.originalPrice.toLocaleString()}</span>
+                                {Boolean(product.originalPrice && product.originalPrice > 0) && (
+                                  <span className="text-[10px] text-neutral-400 line-through">₨ {product.originalPrice!.toLocaleString()}</span>
                                 )}
                               </div>
                               <button
@@ -1575,65 +1744,46 @@ export default function App() {
                     <div className="bg-white rounded-2xl border border-neutral-100 p-6 flex items-center gap-6 shadow-xs">
                       <div className="text-left space-y-1">
                         <div className="text-4xl font-extrabold text-[#788F76] font-sans">
-                          4.9
+                          {averageRating}
                         </div>
                         <div className="flex items-center text-[#D1A066]">
                           {[...Array(5)].map((_, i) => (
-                            <Star key={i} className="w-4 h-4 fill-current" />
+                            <Star
+                              key={i}
+                              className={`w-4 h-4 ${i < Math.round(Number(averageRating)) ? 'fill-current' : 'text-neutral-200'}`}
+                            />
                           ))}
                         </div>
                         <span className="text-[10px] text-neutral-400 uppercase tracking-wider block font-medium">
-                          Based on {reviews.length} reviews
+                          Based on {totalReviews} review{totalReviews === 1 ? '' : 's'}
                         </span>
                       </div>
                       <div className="flex-1 space-y-1.5">
-                        <button
-                          id="rating-filter-5-btn"
-                          onClick={() => setRatingFilter(ratingFilter === 5 ? null : 5)}
-                          className={`flex items-center gap-2 text-xs w-full text-left p-1 rounded-lg hover:bg-[#788F76]/5 transition-all cursor-pointer ${
-                            ratingFilter === 5 ? 'bg-[#788F76]/10 text-[#788F76] font-bold' : 'text-neutral-500'
-                          }`}
-                          title="Filter 5 Star Reviews"
-                        >
-                          <span className="w-4 shrink-0 font-bold">5★</span>
-                          <div className="flex-1 bg-neutral-100 h-2 rounded-full overflow-hidden">
-                            <div className="bg-[#788F76] h-full w-[90%]" />
-                          </div>
-                          <span className="w-8 text-right shrink-0">90%</span>
-                        </button>
-                        <button
-                          id="rating-filter-4-btn"
-                          onClick={() => setRatingFilter(ratingFilter === 4 ? null : 4)}
-                          className={`flex items-center gap-2 text-xs w-full text-left p-1 rounded-lg hover:bg-[#788F76]/5 transition-all cursor-pointer ${
-                            ratingFilter === 4 ? 'bg-[#788F76]/10 text-[#788F76] font-bold' : 'text-neutral-500'
-                          }`}
-                          title="Filter 4 Star Reviews"
-                        >
-                          <span className="w-4 shrink-0 font-bold">4★</span>
-                          <div className="flex-1 bg-neutral-100 h-2 rounded-full overflow-hidden">
-                            <div className="bg-[#788F76] h-full w-[8%]" />
-                          </div>
-                          <span className="w-8 text-right shrink-0">8%</span>
-                        </button>
-                        <button
-                          id="rating-filter-3-btn"
-                          onClick={() => setRatingFilter(ratingFilter === 3 ? null : 3)}
-                          className={`flex items-center gap-2 text-xs w-full text-left p-1 rounded-lg hover:bg-[#788F76]/5 transition-all cursor-pointer ${
-                            ratingFilter === 3 ? 'bg-[#788F76]/10 text-[#788F76] font-bold' : 'text-neutral-500'
-                          }`}
-                          title="Filter 3 Star Reviews"
-                        >
-                          <span className="w-4 shrink-0 font-bold">3★</span>
-                          <div className="flex-1 bg-neutral-100 h-2 rounded-full overflow-hidden">
-                            <div className="bg-[#788F76] h-full w-[2%]" />
-                          </div>
-                          <span className="w-8 text-right shrink-0">2%</span>
-                        </button>
+                        {[5, 4, 3].map((star) => {
+                          const pct = getRatingPercent(star);
+                          return (
+                            <button
+                              key={star}
+                              id={`rating-filter-${star}-btn`}
+                              onClick={() => setRatingFilter(ratingFilter === star ? null : star)}
+                              className={`flex items-center gap-2 text-xs w-full text-left p-1 rounded-lg hover:bg-[#788F76]/5 transition-all cursor-pointer ${
+                                ratingFilter === star ? 'bg-[#788F76]/10 text-[#788F76] font-bold' : 'text-neutral-500'
+                              }`}
+                              title={`Filter ${star} Star Reviews`}
+                            >
+                              <span className="w-4 shrink-0 font-bold">{star}★</span>
+                              <div className="flex-1 bg-neutral-100 h-2 rounded-full overflow-hidden">
+                                <div className="bg-[#788F76] h-full transition-all" style={{ width: `${pct}%` }} />
+                              </div>
+                              <span className="w-8 text-right shrink-0">{pct}%</span>
+                            </button>
+                          );
+                        })}
                       </div>
                     </div>
 
                     {/* Interactive review adding form */}
-                    <ReviewForm onSubmit={handleAddReview} />
+                    <ReviewForm products={activeCatalogProducts} onSubmit={handleAddReview} />
 
                   </div>
 
@@ -1655,45 +1805,50 @@ export default function App() {
                     </div>
 
                     <div className="space-y-4">
-                      {reviews
-                        .filter(r => ratingFilter === null || r.rating === ratingFilter)
-                        .map((rev) => (
-                        <div
-                          key={rev.id}
-                          className="bg-white rounded-2xl border border-neutral-100 p-5 shadow-xs text-left space-y-3"
-                        >
-                          <div className="flex justify-between items-start gap-4">
-                            <div>
-                              <h4 className="font-bold text-sm text-neutral-800 flex items-center gap-1.5">
-                                <span>{rev.name}</span>
-                                {rev.verified && (
-                                  <span className="bg-[#788F76]/10 text-[#788F76] text-[9px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded-full">
-                                    Verified purchaser 🌸
-                                  </span>
-                                )}
-                              </h4>
-                              <p className="text-[11px] text-neutral-400 mt-0.5">Purchased: <strong className="text-neutral-500">{rev.productName}</strong></p>
-                            </div>
-                            <span className="text-[11px] text-neutral-400 font-mono">{rev.date}</span>
-                          </div>
-
-                          {/* rating stars */}
-                          <div className="flex items-center text-[#D1A066]">
-                            {[...Array(5)].map((_, i) => (
-                              <Star
-                                key={i}
-                                className={`w-3.5 h-3.5 ${
-                                  i < rev.rating ? 'fill-current' : 'text-neutral-200'
-                                }`}
-                              />
-                            ))}
-                          </div>
-
-                          <p className="text-xs md:text-sm text-neutral-600 leading-relaxed italic">
-                            "{rev.text}"
-                          </p>
+                      {reviews.filter(r => ratingFilter === null || r.rating === ratingFilter).length === 0 ? (
+                        <div className="bg-white rounded-2xl border border-neutral-100 p-8 text-center text-xs text-neutral-500">
+                          No reviews yet. Share your experience using the form!
                         </div>
-                      ))}
+                      ) : (
+                        reviews
+                          .filter(r => ratingFilter === null || r.rating === ratingFilter)
+                          .map((rev) => (
+                          <div
+                            key={rev.id}
+                            className="bg-white rounded-2xl border border-neutral-100 p-5 shadow-xs text-left space-y-3"
+                          >
+                            <div className="flex justify-between items-start gap-4">
+                              <div>
+                                <h4 className="font-bold text-sm text-neutral-800 flex items-center gap-1.5">
+                                  <span>{rev.name}</span>
+                                  {rev.verified && (
+                                    <span className="bg-[#788F76]/10 text-[#788F76] text-[9px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded-full">
+                                      Verified purchaser 🌸
+                                    </span>
+                                  )}
+                                </h4>
+                                <p className="text-[11px] text-neutral-400 mt-0.5">Product: <strong className="text-neutral-500">{rev.productName}</strong></p>
+                              </div>
+                              <span className="text-[11px] text-neutral-400 font-mono">{rev.date}</span>
+                            </div>
+
+                            <div className="flex items-center text-[#D1A066]">
+                              {[...Array(5)].map((_, i) => (
+                                <Star
+                                  key={i}
+                                  className={`w-3.5 h-3.5 ${
+                                    i < rev.rating ? 'fill-current' : 'text-neutral-200'
+                                  }`}
+                                />
+                              ))}
+                            </div>
+
+                            <p className="text-xs md:text-sm text-neutral-600 leading-relaxed italic">
+                              "{rev.text}"
+                            </p>
+                          </div>
+                        ))
+                      )}
                     </div>
                   </div>
 
@@ -1786,9 +1941,35 @@ export default function App() {
                   <div className="bg-white rounded-3xl p-8 border border-neutral-100 shadow-xs text-left">
                     <h3 className="font-bold text-lg text-neutral-800 mb-6">Send Us a Message 🌸</h3>
                     <form
-                      onSubmit={(e) => {
+                      onSubmit={async (e) => {
                         e.preventDefault();
-                        alert('Message sent successfully! Our customer service representative will contact you via WhatsApp or Email within 24 hours. Shukriya! ❤️');
+                        if (contactSubmitting) return;
+                        const form = e.currentTarget;
+                        const formData = new FormData(form);
+                        setContactSubmitting(true);
+                        setContactError('');
+                        setContactSubmitted(false);
+                        try {
+                          const res = await fetch('/api/contact', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({
+                              name: formData.get('name'),
+                              email: formData.get('email'),
+                              phone: formData.get('phone'),
+                              message: formData.get('message')
+                            })
+                          });
+                          const data = await res.json();
+                          if (!res.ok) throw new Error(data.error || 'Could not send your message.');
+                          form.reset();
+                          setContactSubmitted(true);
+                          setTimeout(() => setContactSubmitted(false), 5000);
+                        } catch (err: any) {
+                          setContactError(err?.message || 'Could not send your message.');
+                        } finally {
+                          setContactSubmitting(false);
+                        }
                       }}
                       className="space-y-4"
                     >
@@ -1798,6 +1979,7 @@ export default function App() {
                         </label>
                         <input
                           id="contact-name"
+                          name="name"
                           type="text"
                           required
                           placeholder="e.g. Ayesha Alvi"
@@ -1811,6 +1993,7 @@ export default function App() {
                         </label>
                         <input
                           id="contact-email"
+                          name="email"
                           type="email"
                           required
                           placeholder="e.g. ayesha@gmail.com"
@@ -1824,6 +2007,7 @@ export default function App() {
                         </label>
                         <input
                           id="contact-phone"
+                          name="phone"
                           type="tel"
                           required
                           placeholder="e.g. +92 312 1234567"
@@ -1837,6 +2021,7 @@ export default function App() {
                         </label>
                         <textarea
                           id="contact-message"
+                          name="message"
                           required
                           rows={4}
                           placeholder="How can we help you? Let us know if you need customized skin recommendation advice!"
@@ -1847,11 +2032,22 @@ export default function App() {
                       <button
                         id="contact-submit-btn"
                         type="submit"
-                        className="w-full bg-[#788F76] text-[#FAF8F5] hover:bg-[#5E725C] font-semibold py-3 px-4 rounded-lg flex items-center justify-center gap-2 transition-all duration-300 shadow-md cursor-pointer"
+                        disabled={contactSubmitting}
+                        className="w-full bg-[#788F76] text-[#FAF8F5] hover:bg-[#5E725C] disabled:bg-neutral-300 font-semibold py-3 px-4 rounded-lg flex items-center justify-center gap-2 transition-all duration-300 shadow-md cursor-pointer"
                       >
-                        <span>Send Message</span>
+                        <span>{contactSubmitting ? 'Sending...' : 'Send Message'}</span>
                         <ChevronRight className="w-4 h-4" />
                       </button>
+                      {contactSubmitted && (
+                        <p className="text-xs text-emerald-700 bg-emerald-50 border border-emerald-100 rounded-lg p-3 text-center font-semibold">
+                          ✓ Message received! Our team will reach out via WhatsApp or Email within 24 hours.
+                        </p>
+                      )}
+                      {contactError && (
+                        <p className="text-xs text-red-700 bg-red-50 border border-red-100 rounded-lg p-3 text-center font-semibold">
+                          ⚠️ {contactError}
+                        </p>
+                      )}
                     </form>
                   </div>
 
@@ -1862,7 +2058,7 @@ export default function App() {
                   <div className="space-y-1.5">
                     <span className="text-[10px] font-mono uppercase tracking-[0.2em] text-[#788F76] font-bold">Nationwide Shipping</span>
                     <h3 className="font-sans text-xl font-bold text-neutral-800">Track Gohar's Organic Shipment 🇵🇰</h3>
-                    <p className="text-xs text-neutral-500">Enter your 6-digit Order Reference ID (e.g. GOH-xxxxxx) received at checkout to view real-time Leopard/TCS tracking milestones.</p>
+                    <p className="text-xs text-neutral-500">Enter the tracking code shown after checkout or in your confirmation email to view your latest shipment status.</p>
                   </div>
 
                   <div className="max-w-md">
@@ -1870,7 +2066,7 @@ export default function App() {
                       <input
                         id="track-order-input"
                         type="text"
-                        placeholder="Enter Order ID (e.g. GOH-123456)"
+                        placeholder="Enter Tracking Code (e.g. GO-...)"
                         value={trackingId}
                         onChange={(e) => {
                           setTrackingId(e.target.value);
@@ -1908,6 +2104,9 @@ export default function App() {
                           <strong className="text-[#788F76] font-bold font-sans">{trackingResult.estArrival}</strong>
                         </div>
                       </div>
+                      <p className="text-[11px] text-neutral-500">
+                        Tracking code {trackingResult.trackingCode} | {trackingResult.itemCount} item(s) | Last updated {trackingResult.lastUpdateDate}
+                      </p>
 
                       {/* step tracker */}
                       <div className="relative flex flex-col md:flex-row justify-between items-stretch md:items-center gap-6 md:gap-4 pl-4 md:pl-0 pt-2">
@@ -1963,7 +2162,10 @@ export default function App() {
               <AdminDashboardView
                 token={token}
                 currentUser={currentUser}
-                onProductsUpdated={fetchProducts}
+                onProductsUpdated={() => {
+                  fetchProducts();
+                  fetchCategories();
+                }}
               />
             )}
           </motion.div>
@@ -2151,10 +2353,11 @@ export default function App() {
               <button
                 id="place-order-checkout-btn"
                 type="submit"
-                className="w-full bg-[#788F76] text-white hover:bg-[#5E725C] font-semibold py-3 px-4 rounded-lg flex items-center justify-center gap-2 transition-all duration-300 shadow-md cursor-pointer mt-4"
+                disabled={placingOrder}
+                className="w-full bg-[#788F76] text-white hover:bg-[#5E725C] disabled:bg-neutral-300 disabled:cursor-not-allowed font-semibold py-3 px-4 rounded-lg flex items-center justify-center gap-2 transition-all duration-300 shadow-md cursor-pointer mt-4"
               >
                 <Check className="w-4.5 h-4.5" />
-                <span>Place Order (COD)</span>
+                <span>{placingOrder ? 'Placing Order...' : 'Place Order (COD)'}</span>
               </button>
             </form>
 
@@ -2248,6 +2451,8 @@ export default function App() {
                 <div>
                   <span className="text-neutral-400 block font-mono">Order Reference ID</span>
                   <strong className="text-neutral-800 font-bold">{placedOrder.id}</strong>
+                  <span className="text-neutral-400 block font-mono mt-3">Public Tracking Code</span>
+                  <strong className="text-neutral-800 font-bold">{placedOrder.trackingCode}</strong>
                 </div>
                 <div className="text-right">
                   <span className="text-neutral-400 block font-mono">Placed Date</span>
@@ -2306,6 +2511,7 @@ export default function App() {
       <RoutineQuizModal
         isOpen={isQuizOpen}
         onClose={() => setIsQuizOpen(false)}
+        products={activeCatalogProducts}
         onAddToCart={handleAddToCart}
         openCart={() => setIsCartOpen(true)}
         onRoutineAdded={(couponCode) => setPrefilledCoupon(couponCode)}
@@ -2314,8 +2520,14 @@ export default function App() {
       {/* Branded Footer */}
       <Footer
         setActiveTab={setActiveTab}
-        onSubscribe={(email) => {
-          alert(`Awesome! ${email} has been subscribed to Gohar's Organics. We've sent a 10% discount promo WELCOME10 to your inbox. 🌸`);
+        onSubscribe={async (email) => {
+          const res = await fetch('/api/newsletter', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email })
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || 'Could not save your subscription.');
         }}
         onStaffLogin={() => openAuthModal('admin')}
       />

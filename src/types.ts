@@ -1,9 +1,16 @@
+export interface Category {
+  id: string;
+  name: string;
+  slug: string;
+}
+
 export interface Product {
   id: string;
   name: string;
   tagline?: string;
   description: string;
-  category: 'serum' | 'soap' | 'hair' | 'gifts';
+  category: string;
+  status?: 'active' | 'draft';
   price: number; // in PKR
   originalPrice?: number; // for showing discount
   image: string;
@@ -21,12 +28,14 @@ export interface Product {
 
 export interface Review {
   id: string;
+  productId?: string;
+  productName: string;
+  userId?: string;
   name: string;
   rating: number;
   text: string;
   date: string;
   verified: boolean;
-  productName: string;
 }
 
 export interface CartItem {
@@ -36,6 +45,8 @@ export interface CartItem {
 
 export interface Order {
   id: string;
+  trackingCode?: string;
+  lastUpdatedAt?: string | Date;
   userId?: string;
   name: string;
   email: string;

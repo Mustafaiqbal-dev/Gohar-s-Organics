@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { X, Lock, Mail, User, Phone, MapPin, Check, Sparkles, Chrome, ShieldCheck } from 'lucide-react';
 import { PAKISTAN_CITIES } from '../data';
 
@@ -12,6 +12,7 @@ interface AuthModalProps {
 }
 
 export default function AuthModal({ isOpen, onClose, onAuthSuccess, initialMode = 'customer' }: AuthModalProps) {
+  const oauthPopupRef = useRef<Window | null>(null);
   const [portal, setPortal] = useState<AuthPortal>('customer');
   const [customerMode, setCustomerMode] = useState<'login' | 'signup'>('login');
   const [name, setName] = useState('');
@@ -39,6 +40,7 @@ export default function AuthModal({ isOpen, onClose, onAuthSuccess, initialMode 
     const handleOAuthMessage = (event: MessageEvent) => {
       // The popup is served by this same origin; reject anything else.
       if (event.origin !== window.location.origin) return;
+      if (!oauthPopupRef.current || event.source !== oauthPopupRef.current) return;
 
       if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
         const { token: oauthToken, user: oauthUser } = event.data;
@@ -87,6 +89,8 @@ export default function AuthModal({ isOpen, onClose, onAuthSuccess, initialMode 
 
       if (!authWindow) {
         setError('Popup blocker active! Please allow popups for Gohar\'s Organics to sign in with Google.');
+      } else {
+        oauthPopupRef.current = authWindow;
       }
     } catch (err: any) {
       setError(err.message || 'Failed to start Google login flow.');
@@ -272,7 +276,7 @@ export default function AuthModal({ isOpen, onClose, onAuthSuccess, initialMode 
                 type="email"
                 required
                 autoComplete="email"
-                placeholder={portal === 'admin' ? 'admin@goharsorganics.com' : 'e.g. sana@gmail.com'}
+                placeholder={portal === 'admin' ? 'Enter administrator email' : 'e.g. sana@gmail.com'}
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 className="w-full bg-[#FAF8F5] border border-neutral-200 text-xs pl-10 pr-4 py-2.5 rounded-xl focus:outline-none focus:ring-1 focus:ring-[#788F76] text-neutral-800"

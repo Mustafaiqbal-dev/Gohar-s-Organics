@@ -3,21 +3,30 @@ import { Instagram, Facebook, ArrowRight, Heart, Shield, Mail, MapPin, Truck, Lo
 
 interface FooterProps {
   setActiveTab: (tab: string) => void;
-  onSubscribe: (email: string) => void;
+  onSubscribe: (email: string) => Promise<void>;
   onStaffLogin: () => void;
 }
 
 export default function Footer({ setActiveTab, onSubscribe, onStaffLogin }: FooterProps) {
   const [email, setEmail] = useState('');
   const [isSubscribed, setIsSubscribed] = useState(false);
+  const [subscribeError, setSubscribeError] = useState('');
+  const [submitting, setSubmitting] = useState(false);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (email.trim()) {
-      onSubscribe(email);
+    if (!email.trim() || submitting) return;
+    setSubmitting(true);
+    setSubscribeError('');
+    try {
+      await onSubscribe(email.trim());
       setIsSubscribed(true);
       setEmail('');
       setTimeout(() => setIsSubscribed(false), 5000);
+    } catch (err: any) {
+      setSubscribeError(err?.message || 'Could not save your subscription.');
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -51,13 +60,14 @@ export default function Footer({ setActiveTab, onSubscribe, onStaffLogin }: Foot
             >
               <Instagram className="w-4 h-4" />
             </a>
-            <a
-              href="#"
-              className="p-2.5 rounded-full bg-[#2D332D] text-[#FAF8F5] hover:text-[#788F76] hover:bg-white/10 transition-all duration-300"
-              title="Facebook Page"
+            <button
+              type="button"
+              onClick={() => setActiveTab('contact')}
+              className="p-2.5 rounded-full bg-[#2D332D] text-[#FAF8F5] hover:text-[#788F76] hover:bg-white/10 transition-all duration-300 cursor-pointer"
+              title="Contact & Socials"
             >
               <Facebook className="w-4 h-4" />
-            </a>
+            </button>
           </div>
         </div>
 
@@ -169,7 +179,8 @@ export default function Footer({ setActiveTab, onSubscribe, onStaffLogin }: Foot
             <button
               id="footer-subscribe-btn"
               type="submit"
-              className="absolute right-2 top-1/2 -translate-y-1/2 p-2 bg-[#788F76] text-[#FAF8F5] hover:bg-[#5E725C] rounded-lg transition-colors"
+              disabled={submitting}
+              className="absolute right-2 top-1/2 -translate-y-1/2 p-2 bg-[#788F76] text-[#FAF8F5] hover:bg-[#5E725C] disabled:bg-neutral-500 rounded-lg transition-colors"
               title="Subscribe"
             >
               <ArrowRight className="w-3.5 h-3.5" />
@@ -178,6 +189,11 @@ export default function Footer({ setActiveTab, onSubscribe, onStaffLogin }: Foot
           {isSubscribed && (
             <p className="text-xs text-[#788F76] font-mono font-bold animate-fadeIn">
               ✓ Shukriya! Use code WELCOME10 for 10% off! 🌸
+            </p>
+          )}
+          {subscribeError && (
+            <p className="text-xs text-red-300 font-mono font-bold animate-fadeIn">
+              ⚠️ {subscribeError}
             </p>
           )}
         </div>

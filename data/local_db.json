@@ -10,6 +10,17 @@
       "address": "",
       "city": "Karachi",
       "createdAt": "2026-11-25T13:42:07.245Z"
+    },
+    {
+      "id": "usr_6t2k2bo2e",
+      "name": "Store Admin",
+      "email": "admin-dev@goharsorganics.local",
+      "passwordHash": "$2b$10$QnqyCqI4LXJlXPj3jksOiuGWFB5DsbS1tJsNuIVC7CrK70dmifOgW",
+      "role": "admin",
+      "phone": "",
+      "address": "",
+      "city": "Karachi",
+      "createdAt": "2026-12-04T04:59:01.450Z"
     }
   ],
   "products": [
@@ -113,7 +124,62 @@
       "ingredients": "Clear Organic Glycerine Base, Virgin Coconut Oil, Sweet Almond Oil, Rosehip Hydrosol, Natural Aromatic Rose Oil, Pink Mica Colorant.",
       "stock": 50,
       "badge": "Special Release"
+    },
+    {
+      "id": "brightening-body-lotion-zxcs",
+      "name": "Brightening Body Lotion",
+      "tagline": "Glow Naturally. Shine Organically. ✨",
+      "description": "Brightening Body Lotion\n\nReveal naturally radiant, even-toned skin with Gohar's Organic Brightening Body Lotion. A lightweight, healing hydrating formula enriched with organic ingredients to deeply nourish, brighten, and soften your skin with every use.\n\nKey Benefits:\n\nBrightens & evens skin tone\nDeep hydration & nourishment\nSoft, smooth & glowing skin\n100% Organic & gentle for daily use\nHow to use: Apply daily on clean skin and massage until absorbed.",
+      "category": "lotion",
+      "status": "active",
+      "price": 1500,
+      "originalPrice": 3000,
+      "image": "/uploads/1796364024667-cd53abc0636e.jpg",
+      "rating": 5,
+      "reviewsCount": 0,
+      "isFeatured": true,
+      "skinType": "All Skin Types",
+      "concern": "Glow & Texture",
+      "details": [
+        "Deeply cleanses pores",
+        "Brightens skin texture",
+        "Organic & vegan"
+      ],
+      "usage": "Apply daily on clean skin and massage until absorbed.",
+      "ingredients": "Distilled Water | Aloe Vera Gel | Sweet Almond Oil | Shea Butter | Emulsifying Wax | Glycerin | Vitamin C | Vitamin E |",
+      "stock": 30,
+      "badge": "New Arrival"
     }
   ],
-  "orders": []
+  "orders": [],
+  "categories": [
+    {
+      "id": "cat-serum",
+      "name": "Serum",
+      "slug": "serum"
+    },
+    {
+      "id": "cat-soap",
+      "name": "Soap",
+      "slug": "soap"
+    },
+    {
+      "id": "cat-hair",
+      "name": "Hair Care",
+      "slug": "hair"
+    },
+    {
+      "id": "cat-gifts",
+      "name": "Gifts & Packets",
+      "slug": "gifts"
+    },
+    {
+      "id": "cat-lotion",
+      "name": "Lotion",
+      "slug": "lotion"
+    }
+  ],
+  "reviews": [],
+  "newsletterSubscribers": [],
+  "contactMessages": []
 }

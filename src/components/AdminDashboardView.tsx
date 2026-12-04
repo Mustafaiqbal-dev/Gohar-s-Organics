@@ -1,7 +1,19 @@
-import React, { useState, useEffect } from 'react';
-import { LayoutDashboard, ShoppingBag, Users, Package, RefreshCw, Check, Edit2, Trash2, Plus, X, Save } from 'lucide-react';
-import { Product, Order } from '../types';
-import { PAKISTAN_CITIES } from '../data';
+import React, { useState, useEffect, useRef } from 'react';
+import {
+  ShoppingBag,
+  Users,
+  Package,
+  RefreshCw,
+  Check,
+  Edit2,
+  Trash2,
+  Plus,
+  X,
+  Save,
+  Upload,
+  Star
+} from 'lucide-react';
+import { Category, Product, Order } from '../types';
 
 interface AdminDashboardViewProps {
   token: string | null;
@@ -9,52 +21,89 @@ interface AdminDashboardViewProps {
   onProductsUpdated: () => void;
 }
 
+const MAX_UPLOAD_BYTES = 2 * 1024 * 1024;
+
 export default function AdminDashboardView({ token, currentUser, onProductsUpdated }: AdminDashboardViewProps) {
   const [activeSubTab, setActiveSubTab] = useState<'orders' | 'products'>('orders');
   const [orders, setOrders] = useState<Order[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
+  const [categories, setCategories] = useState<Category[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
 
+  // Inline category creator state
+  const [newCategoryName, setNewCategoryName] = useState('');
+  const [categoryBusy, setCategoryBusy] = useState(false);
+
   // Product Form states
   const [isProductModalOpen, setIsProductModalOpen] = useState(false);
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
-  
+  const [modalError, setModalError] = useState('');
+  const [savingProduct, setSavingProduct] = useState(false);
+
   const [prodId, setProdId] = useState('');
   const [prodName, setProdName] = useState('');
   const [prodTagline, setProdTagline] = useState('');
   const [prodDesc, setProdDesc] = useState('');
-  const [prodCategory, setProdCategory] = useState<'serum' | 'soap' | 'hair' | 'gifts'>('serum');
-  const [prodPrice, setProdPrice] = useState(1000);
-  const [prodOriginalPrice, setProdOriginalPrice] = useState(1500);
+  const [prodCategory, setProdCategory] = useState('');
+  const [prodStatus, setProdStatus] = useState<'active' | 'draft'>('active');
+  const [prodIsFeatured, setProdIsFeatured] = useState(false);
+  const [prodPrice, setProdPrice] = useState('1000');
+  const [prodOriginalPrice, setProdOriginalPrice] = useState('1500');
   const [prodImage, setProdImage] = useState('/images/hydra_glow_serum_1782659375871.jpg');
+  const [previewSrc, setPreviewSrc] = useState('/images/hydra_glow_serum_1782659375871.jpg');
+  const [uploadingImage, setUploadingImage] = useState(false);
+  const [uploadError, setUploadError] = useState('');
   const [prodSkinType, setProdSkinType] = useState('All Skin Types');
   const [prodConcern, setProdConcern] = useState('Glow & Texture');
   const [prodDetails, setProdDetails] = useState('');
   const [prodUsage, setProdUsage] = useState('');
   const [prodIngredients, setProdIngredients] = useState('');
-  const [prodStock, setProdStock] = useState(25);
+  const [prodStock, setProdStock] = useState('25');
   const [prodBadge, setProdBadge] = useState('');
+
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const objectUrlRef = useRef<string | null>(null);
+
+  const revokeObjectUrl = () => {
+    if (objectUrlRef.current) {
+      URL.revokeObjectURL(objectUrlRef.current);
+      objectUrlRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    return () => revokeObjectUrl();
+  }, []);
 
   const fetchDashboardData = async () => {
     if (!token) return;
     setLoading(true);
     setError('');
     try {
-      // Fetch Orders
-      const ordRes = await fetch('/api/orders', {
-        headers: { 'Authorization': `Bearer ${token}` }
-      });
-      if (!ordRes.ok) throw new Error('Could not fetch store orders.');
-      const ordData = await ordRes.json();
-      setOrders(ordData);
+      const [ordRes, prodRes, catRes] = await Promise.all([
+        fetch('/api/orders', {
+          headers: { Authorization: `Bearer ${token}` }
+        }),
+        fetch('/api/products?includeDrafts=true', {
+          headers: { Authorization: `Bearer ${token}` }
+        }),
+        fetch('/api/categories')
+      ]);
 
-      // Fetch Products
-      const prodRes = await fetch('/api/products');
+      if (!ordRes.ok) throw new Error('Could not fetch store orders.');
       if (!prodRes.ok) throw new Error('Could not fetch store products.');
-      const prodData = await prodRes.json();
+      if (!catRes.ok) throw new Error('Could not fetch store categories.');
+
+      const [ordData, prodData, catData] = await Promise.all([
+        ordRes.json(),
+        prodRes.json(),
+        catRes.json()
+      ]);
+      setOrders(ordData);
       setProducts(prodData);
+      setCategories(catData);
     } catch (err: any) {
       setError(err.message || 'Error pulling administrator telemetry.');
     } finally {
@@ -73,7 +122,7 @@ export default function AdminDashboardView({ token, currentUser, onProductsUpdat
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
+          Authorization: `Bearer ${token}`
         },
         body: JSON.stringify({ status: newStatus })
       });
@@ -88,8 +137,68 @@ export default function AdminDashboardView({ token, currentUser, onProductsUpdat
     }
   };
 
+  // Add category inline
+  const handleAddCategory = async () => {
+    const clean = newCategoryName.trim();
+    if (!clean) return;
+    setError('');
+    setModalError('');
+    setCategoryBusy(true);
+    try {
+      const res = await fetch('/api/categories', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify({ name: clean })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Could not add category.');
+      }
+      setCategories((prev) => [...prev, data]);
+      setProdCategory(data.slug);
+      setNewCategoryName('');
+      setSuccess(`Category "${data.name}" added.`);
+      setTimeout(() => setSuccess(''), 2500);
+      onProductsUpdated();
+    } catch (err: any) {
+      const msg = err.message || 'Could not add category.';
+      if (isProductModalOpen) setModalError(msg);
+      else setError(msg);
+    } finally {
+      setCategoryBusy(false);
+    }
+  };
+
+  // Delete unused category
+  const handleDeleteCategory = async (cat: Category) => {
+    setError('');
+    try {
+      const res = await fetch(`/api/categories/${encodeURIComponent(cat.id)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Could not delete category.');
+      }
+      setCategories((prev) => prev.filter((c) => c.id !== cat.id));
+      setSuccess(`Category "${cat.name}" deleted.`);
+      setTimeout(() => setSuccess(''), 2500);
+      onProductsUpdated();
+    } catch (err: any) {
+      setError(err.message || 'Could not delete category.');
+    }
+  };
+
   // Open product creator or editor
   const openProductForm = (product: Product | null = null) => {
+    revokeObjectUrl();
+    setModalError('');
+    setUploadError('');
+
     if (product) {
       setEditingProduct(product);
       setProdId(product.id);
@@ -97,91 +206,157 @@ export default function AdminDashboardView({ token, currentUser, onProductsUpdat
       setProdTagline(product.tagline || '');
       setProdDesc(product.description);
       setProdCategory(product.category);
-      setProdPrice(product.price);
-      setProdOriginalPrice(product.originalPrice || 0);
+      setProdStatus(product.status === 'draft' ? 'draft' : 'active');
+      setProdIsFeatured(Boolean(product.isFeatured));
+      setProdPrice(String(product.price));
+      setProdOriginalPrice(product.originalPrice ? String(product.originalPrice) : '');
       setProdImage(product.image);
+      setPreviewSrc(product.image);
       setProdSkinType(product.skinType || 'All Skin Types');
       setProdConcern(product.concern || 'Glow & Texture');
       setProdDetails(product.details ? product.details.join('\n') : '');
       setProdUsage(product.usage || '');
       setProdIngredients(product.ingredients || '');
-      setProdStock(product.stock || 0);
+      setProdStock(String(product.stock ?? 0));
       setProdBadge(product.badge || '');
     } else {
       setEditingProduct(null);
-      setProdId('prod_' + Math.floor(1000 + Math.random() * 9000));
+      setProdId('');
       setProdName('');
       setProdTagline('');
       setProdDesc('');
-      setProdCategory('serum');
-      setProdPrice(1000);
-      setProdOriginalPrice(1500);
-      setProdImage('/images/hydra_glow_serum_1782659375871.jpg');
+      setProdCategory(categories[0]?.slug || 'serum');
+      setProdStatus('active');
+      setProdIsFeatured(false);
+      setProdPrice('1000');
+      setProdOriginalPrice('1500');
+      const defaultImg = '/images/hydra_glow_serum_1782659375871.jpg';
+      setProdImage(defaultImg);
+      setPreviewSrc(defaultImg);
       setProdSkinType('All Skin Types');
       setProdConcern('Glow & Texture');
       setProdDetails('Deeply cleanses pores\nBrightens skin texture\nOrganic & vegan');
       setProdUsage('Apply onto damp face, lather, and rinse.');
       setProdIngredients('Pure Aloe Vera extract, Essential Oils.');
-      setProdStock(30);
+      setProdStock('30');
       setProdBadge('New Arrival');
     }
     setIsProductModalOpen(true);
+  };
+
+  // Upload image file to /api/upload-image with instant local preview
+  const handleImageFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setUploadError('');
+    if (!file.type.startsWith('image/')) {
+      setUploadError('Please select a valid image file (JPG, PNG, or WebP).');
+      return;
+    }
+    if (file.size > MAX_UPLOAD_BYTES) {
+      setUploadError('Image file is too large. Maximum allowed size is 2MB.');
+      return;
+    }
+
+    revokeObjectUrl();
+    const localPreview = URL.createObjectURL(file);
+    objectUrlRef.current = localPreview;
+    setPreviewSrc(localPreview);
+    setUploadingImage(true);
+
+    try {
+      const formData = new FormData();
+      formData.append('image', file);
+
+      const res = await fetch('/api/upload-image', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        body: formData
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Image upload failed.');
+      }
+
+      setProdImage(data.imageUrl);
+      setPreviewSrc(data.imageUrl);
+      revokeObjectUrl();
+    } catch (err: any) {
+      setUploadError(err.message || 'Image upload failed.');
+      setPreviewSrc(prodImage);
+      revokeObjectUrl();
+    } finally {
+      setUploadingImage(false);
+    }
   };
 
   // Save product (create or edit)
   const handleSaveProduct = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    setModalError('');
     setSuccess('');
-    
-    const detailsArr = prodDetails.split('\n').filter(line => line.trim() !== '');
-    
-    const payload: Product = {
-      id: prodId,
-      name: prodName,
-      tagline: prodTagline || undefined,
-      description: prodDesc,
+
+    const detailsArr = prodDetails
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line !== '');
+
+    const priceNum = Number(prodPrice);
+    const origPriceNum = prodOriginalPrice.trim() === '' ? 0 : Number(prodOriginalPrice);
+    const stockNum = Number(prodStock);
+
+    const payload = {
+      name: prodName.trim(),
+      tagline: prodTagline.trim() || undefined,
+      description: prodDesc.trim(),
       category: prodCategory,
-      price: prodPrice,
-      originalPrice: prodOriginalPrice > 0 ? prodOriginalPrice : undefined,
-      image: prodImage,
-      rating: editingProduct ? editingProduct.rating : 5,
-      reviewsCount: editingProduct ? editingProduct.reviewsCount : 0,
-      isFeatured: editingProduct ? editingProduct.isFeatured : false,
-      skinType: prodSkinType || undefined,
-      concern: prodConcern || undefined,
+      status: prodStatus,
+      isFeatured: prodIsFeatured,
+      price: priceNum,
+      originalPrice: origPriceNum > 0 ? origPriceNum : undefined,
+      image: prodImage.trim(),
+      skinType: prodSkinType.trim() || undefined,
+      concern: prodConcern.trim() || undefined,
       details: detailsArr,
-      usage: prodUsage,
-      ingredients: prodIngredients,
-      stock: prodStock,
-      badge: prodBadge || undefined
+      usage: prodUsage.trim(),
+      ingredients: prodIngredients.trim(),
+      stock: stockNum,
+      badge: prodBadge.trim() || undefined
     };
 
+    setSavingProduct(true);
     try {
-      const endpoint = editingProduct ? `/api/products/${editingProduct.id}` : '/api/products';
+      const endpoint = editingProduct
+        ? `/api/products/${encodeURIComponent(editingProduct.id)}`
+        : '/api/products';
       const method = editingProduct ? 'PUT' : 'POST';
 
       const res = await fetch(endpoint, {
         method,
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
+          Authorization: `Bearer ${token}`
         },
         body: JSON.stringify(payload)
       });
 
       const data = await res.json();
       if (!res.ok) {
-        throw new Error(data.error || 'Failed to preserve product state.');
+        throw new Error(data.error || 'Failed to save product.');
       }
 
       setSuccess(editingProduct ? 'Product details updated successfully.' : 'New product created successfully.');
       setIsProductModalOpen(false);
       setTimeout(() => setSuccess(''), 2500);
       fetchDashboardData();
-      onProductsUpdated(); // Refresh App state list
+      onProductsUpdated();
     } catch (err: any) {
-      setError(err.message || 'Catalog saving error.');
+      setModalError(err.message || 'Catalog saving error.');
+    } finally {
+      setSavingProduct(false);
     }
   };
 
@@ -191,14 +366,14 @@ export default function AdminDashboardView({ token, currentUser, onProductsUpdat
     setError('');
     setSuccess('');
     try {
-      const res = await fetch(`/api/products/${id}`, {
+      const res = await fetch(`/api/products/${encodeURIComponent(id)}`, {
         method: 'DELETE',
         headers: {
-          'Authorization': `Bearer ${token}`
+          Authorization: `Bearer ${token}`
         }
       });
       if (!res.ok) throw new Error('Could not delete product.');
-      
+
       setSuccess('Product deleted successfully.');
       setTimeout(() => setSuccess(''), 2500);
       fetchDashboardData();
@@ -228,7 +403,7 @@ export default function AdminDashboardView({ token, currentUser, onProductsUpdat
           <h1 className="text-3xl font-serif text-[#2D332D] font-bold">Management Dashboard</h1>
           <p className="text-xs text-neutral-500 mt-1">Configure your organic pharmacy, review shipments, and inspect Pakistan-wide clients.</p>
         </div>
-        
+
         <div className="flex gap-3">
           <button
             onClick={fetchDashboardData}
@@ -238,7 +413,7 @@ export default function AdminDashboardView({ token, currentUser, onProductsUpdat
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
             <span>Sync Stats</span>
           </button>
-          
+
           <button
             onClick={() => openProductForm(null)}
             className="bg-[#788F76] text-white hover:bg-[#5E725C] font-semibold px-5 py-2.5 rounded-xl text-xs flex items-center gap-1.5 cursor-pointer shadow-md transition-all"
@@ -260,7 +435,7 @@ export default function AdminDashboardView({ token, currentUser, onProductsUpdat
             <strong className="text-2xl font-bold text-neutral-800">{orders.length}</strong>
           </div>
         </div>
-        
+
         <div className="bg-white p-5 rounded-3xl border border-neutral-100/80 shadow-xs flex items-center gap-4">
           <div className="w-12 h-12 bg-amber-50 text-amber-600 rounded-2xl flex items-center justify-center">
             <Package className="w-5 h-5" />
@@ -376,81 +551,148 @@ export default function AdminDashboardView({ token, currentUser, onProductsUpdat
         </div>
       ) : (
         /* PRODUCTS MANAGER CATALOG PANEL */
-        <div className="bg-white rounded-3xl border border-neutral-100 shadow-xs overflow-x-auto">
-          {products.length === 0 ? (
-            <div className="p-12 text-center text-xs text-neutral-400 font-mono">Store catalog is empty.</div>
-          ) : (
-            <table className="w-full text-left text-xs text-neutral-600">
-              <thead className="bg-[#FAF8F5] text-neutral-400 font-mono font-bold uppercase border-b border-neutral-100 text-[10px] tracking-wider">
-                <tr>
-                  <th className="p-4">Product Info</th>
-                  <th className="p-4">Category</th>
-                  <th className="p-4">Price / Discount</th>
-                  <th className="p-4">Stock Level</th>
-                  <th className="p-4 text-center">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-neutral-50">
-                {products.map((p) => (
-                  <tr key={p.id} className="hover:bg-neutral-50/50 transition-colors">
-                    <td className="p-4 flex items-center gap-3">
-                      <div className="w-10 h-10 rounded overflow-hidden bg-neutral-100 shrink-0 border border-neutral-100">
-                        <img src={p.image} className="w-full h-full object-cover" referrerPolicy="no-referrer" />
-                      </div>
-                      <div className="space-y-0.5">
-                        <strong className="block text-neutral-800 text-sm">{p.name}</strong>
-                        <span className="block text-[10px] font-mono text-neutral-400 uppercase">{p.id}</span>
-                        {p.badge && <span className="inline-block text-[9px] bg-amber-100 text-amber-800 px-1.5 py-0.5 rounded font-mono font-bold uppercase">{p.badge}</span>}
-                      </div>
-                    </td>
-                    <td className="p-4 font-mono font-bold text-neutral-500 uppercase">{p.category}</td>
-                    <td className="p-4 space-y-0.5">
-                      <span className="block font-bold text-[#788F76] text-sm">₨ {p.price.toLocaleString()}</span>
-                      {p.originalPrice && <span className="block text-[10px] text-neutral-400 line-through">₨ {p.originalPrice.toLocaleString()}</span>}
-                    </td>
-                    <td className="p-4">
-                      <span className={`px-2.5 py-1 rounded-full text-[10px] font-bold font-mono uppercase ${
-                        p.stock <= 5 ? 'bg-red-100 text-red-800' : 'bg-[#788F76]/10 text-[#788F76]'
-                      }`}>
-                        {p.stock} Units left
-                      </span>
-                    </td>
-                    <td className="p-4">
-                      <div className="flex justify-center items-center gap-2">
-                        <button
-                          id={`edit-prod-${p.id}`}
-                          onClick={() => openProductForm(p)}
-                          className="p-2 border border-neutral-200 hover:border-[#788F76] text-neutral-500 hover:text-[#788F76] bg-white hover:bg-[#788F76]/5 rounded-lg transition-all cursor-pointer"
-                          title="Edit Product"
-                        >
-                          <Edit2 className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          id={`delete-prod-${p.id}`}
-                          onClick={() => handleDeleteProduct(p.id)}
-                          className="p-2 border border-neutral-200 hover:border-red-500 text-neutral-500 hover:text-red-500 bg-white hover:bg-red-50 rounded-lg transition-all cursor-pointer"
-                          title="Delete Product"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
+        <div className="space-y-6">
+          {/* Inline Category Manager */}
+          <div className="bg-white rounded-3xl border border-neutral-100 shadow-xs p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="space-y-2">
+              <span className="text-[10px] font-mono uppercase tracking-wider text-neutral-400 font-bold block">Store Categories ({categories.length})</span>
+              <div className="flex flex-wrap gap-2">
+                {categories.map((cat) => (
+                  <span
+                    key={cat.id}
+                    className="inline-flex items-center gap-1.5 bg-[#FAF8F5] border border-neutral-200 text-neutral-700 px-3 py-1 rounded-full text-xs font-medium"
+                  >
+                    <span>{cat.name}</span>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteCategory(cat)}
+                      className="text-neutral-400 hover:text-red-500 cursor-pointer"
+                      title={`Delete ${cat.name}`}
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </span>
                 ))}
-              </tbody>
-            </table>
-          )}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <input
+                id="admin-new-category-input"
+                type="text"
+                placeholder="New category name (e.g. Serums)"
+                value={newCategoryName}
+                onChange={(e) => setNewCategoryName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleAddCategory();
+                  }
+                }}
+                className="bg-[#FAF8F5] border border-neutral-200 px-3 py-2 rounded-xl text-xs focus:outline-none focus:ring-1 focus:ring-[#788F76] text-neutral-800 w-56"
+              />
+              <button
+                id="admin-add-category-btn"
+                type="button"
+                disabled={categoryBusy || !newCategoryName.trim()}
+                onClick={handleAddCategory}
+                className="bg-[#788F76] text-white hover:bg-[#5E725C] disabled:bg-neutral-300 px-4 py-2 rounded-xl text-xs font-semibold cursor-pointer transition-colors"
+              >
+                Add Category
+              </button>
+            </div>
+          </div>
+
+          <div className="bg-white rounded-3xl border border-neutral-100 shadow-xs overflow-x-auto">
+            {products.length === 0 ? (
+              <div className="p-12 text-center text-xs text-neutral-400 font-mono">Store catalog is empty.</div>
+            ) : (
+              <table className="w-full text-left text-xs text-neutral-600">
+                <thead className="bg-[#FAF8F5] text-neutral-400 font-mono font-bold uppercase border-b border-neutral-100 text-[10px] tracking-wider">
+                  <tr>
+                    <th className="p-4">Product Info</th>
+                    <th className="p-4">Category</th>
+                    <th className="p-4">Status & Featured</th>
+                    <th className="p-4">Price / Discount</th>
+                    <th className="p-4">Stock Level</th>
+                    <th className="p-4 text-center">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-neutral-50">
+                  {products.map((p) => (
+                    <tr key={p.id} className="hover:bg-neutral-50/50 transition-colors">
+                      <td className="p-4 flex items-center gap-3">
+                        <div className="w-10 h-10 rounded overflow-hidden bg-neutral-100 shrink-0 border border-neutral-100">
+                          <img src={p.image} className="w-full h-full object-cover" referrerPolicy="no-referrer" />
+                        </div>
+                        <div className="space-y-0.5">
+                          <strong className="block text-neutral-800 text-sm">{p.name}</strong>
+                          <span className="block text-[10px] font-mono text-neutral-400 uppercase">{p.id}</span>
+                          {p.badge && <span className="inline-block text-[9px] bg-amber-100 text-amber-800 px-1.5 py-0.5 rounded font-mono font-bold uppercase">{p.badge}</span>}
+                        </div>
+                      </td>
+                      <td className="p-4 font-mono font-bold text-neutral-500 uppercase">{p.category}</td>
+                      <td className="p-4 space-y-1">
+                        <span className={`inline-block px-2.5 py-0.5 rounded-full text-[10px] font-bold font-mono uppercase ${
+                          p.status === 'draft' ? 'bg-neutral-200 text-neutral-700' : 'bg-emerald-100 text-emerald-800'
+                        }`}>
+                          {p.status === 'draft' ? 'Draft' : 'Active'}
+                        </span>
+                        {p.isFeatured && (
+                          <span className="ml-1.5 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold font-mono uppercase bg-amber-100 text-amber-800">
+                            <Star className="w-2.5 h-2.5 fill-current" />
+                            Featured
+                          </span>
+                        )}
+                      </td>
+                      <td className="p-4 space-y-0.5">
+                        <span className="block font-bold text-[#788F76] text-sm">₨ {p.price.toLocaleString()}</span>
+                        {Boolean(p.originalPrice && p.originalPrice > 0) && (
+                          <span className="block text-[10px] text-neutral-400 line-through">₨ {p.originalPrice!.toLocaleString()}</span>
+                        )}
+                      </td>
+                      <td className="p-4">
+                        <span className={`px-2.5 py-1 rounded-full text-[10px] font-bold font-mono uppercase ${
+                          p.stock <= 5 ? 'bg-red-100 text-red-800' : 'bg-[#788F76]/10 text-[#788F76]'
+                        }`}>
+                          {p.stock} Units left
+                        </span>
+                      </td>
+                      <td className="p-4">
+                        <div className="flex justify-center items-center gap-2">
+                          <button
+                            id={`edit-prod-${p.id}`}
+                            onClick={() => openProductForm(p)}
+                            className="p-2 border border-neutral-200 hover:border-[#788F76] text-neutral-500 hover:text-[#788F76] bg-white hover:bg-[#788F76]/5 rounded-lg transition-all cursor-pointer"
+                            title="Edit Product"
+                          >
+                            <Edit2 className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            id={`delete-prod-${p.id}`}
+                            onClick={() => handleDeleteProduct(p.id)}
+                            className="p-2 border border-neutral-200 hover:border-red-500 text-neutral-500 hover:text-red-500 bg-white hover:bg-red-50 rounded-lg transition-all cursor-pointer"
+                            title="Delete Product"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
         </div>
       )}
 
       {/* PRODUCT CREATION/EDITION MODAL DIALOG */}
       {isProductModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-fadeIn">
-          {/* Backdrop */}
           <div className="absolute inset-0 cursor-pointer" onClick={() => setIsProductModalOpen(false)} />
-          
+
           <div className="bg-white rounded-3xl w-full max-w-2xl relative z-10 shadow-2xl overflow-hidden max-h-[90vh] flex flex-col animate-scaleUp text-left border border-neutral-100">
-            {/* Header */}
             <div className="bg-[#788F76] text-white p-6 relative flex justify-between items-center">
               <div>
                 <h3 className="font-serif text-lg font-bold tracking-wide uppercase">
@@ -467,29 +709,36 @@ export default function AdminDashboardView({ token, currentUser, onProductsUpdat
               </button>
             </div>
 
-            {/* Scrollable Form Body */}
             <form onSubmit={handleSaveProduct} className="p-6 overflow-y-auto space-y-4 grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-4 text-xs">
-              
-              {/* Product ID (Disabled if editing) */}
-              <div className="col-span-1">
-                <label className="block text-[10px] font-bold uppercase tracking-wider text-neutral-500 mb-1 font-mono">Product Unique ID *</label>
-                <input
-                  type="text"
-                  required
-                  disabled={!!editingProduct}
-                  placeholder="e.g. skin-brightening-cream"
-                  value={prodId}
-                  onChange={(e) => setProdId(e.target.value.toLowerCase().trim().replace(/ /g, '-'))}
-                  className="w-full bg-[#FAF8F5] disabled:bg-neutral-100 border border-neutral-200 px-3 py-2.5 rounded-xl focus:outline-none focus:ring-1 focus:ring-[#788F76] text-neutral-800 font-mono font-bold"
-                />
-              </div>
+              {modalError && (
+                <div className="col-span-2 bg-red-50 text-red-600 border border-red-100 p-3 rounded-xl text-xs font-medium">
+                  ⚠️ {modalError}
+                </div>
+              )}
+
+              {/* Product ID: hidden on create, read-only on edit */}
+              {editingProduct && (
+                <div className="col-span-2">
+                  <label className="block text-[10px] font-bold uppercase tracking-wider text-neutral-500 mb-1 font-mono">
+                    Product Unique ID (Read-Only)
+                  </label>
+                  <input
+                    type="text"
+                    readOnly
+                    disabled
+                    value={prodId}
+                    className="w-full bg-neutral-100 border border-neutral-200 px-3 py-2.5 rounded-xl text-neutral-600 font-mono font-bold cursor-not-allowed"
+                  />
+                </div>
+              )}
 
               {/* Product Name */}
-              <div className="col-span-1">
+              <div className="col-span-2">
                 <label className="block text-[10px] font-bold uppercase tracking-wider text-neutral-500 mb-1 font-mono">Product Name *</label>
                 <input
                   type="text"
                   required
+                  minLength={3}
                   placeholder="e.g. Saffron Glow Cream"
                   value={prodName}
                   onChange={(e) => setProdName(e.target.value)}
@@ -514,6 +763,7 @@ export default function AdminDashboardView({ token, currentUser, onProductsUpdat
                 <label className="block text-[10px] font-bold uppercase tracking-wider text-neutral-500 mb-1 font-mono">Description *</label>
                 <textarea
                   required
+                  maxLength={2000}
                   rows={3}
                   placeholder="Provide precise details of product value, natural compounds, etc."
                   value={prodDesc}
@@ -522,19 +772,70 @@ export default function AdminDashboardView({ token, currentUser, onProductsUpdat
                 />
               </div>
 
-              {/* Category */}
-              <div>
-                <label className="block text-[10px] font-bold uppercase tracking-wider text-neutral-500 mb-1 font-mono">Category *</label>
+              {/* Category + Inline Add Category */}
+              <div className="col-span-2 md:col-span-1 space-y-2">
+                <label className="block text-[10px] font-bold uppercase tracking-wider text-neutral-500 font-mono">Category *</label>
                 <select
                   value={prodCategory}
-                  onChange={(e: any) => setProdCategory(e.target.value)}
+                  onChange={(e) => setProdCategory(e.target.value)}
                   className="w-full bg-[#FAF8F5] border border-neutral-200 px-3 py-2.5 rounded-xl focus:outline-none focus:ring-1 focus:ring-[#788F76] text-neutral-800 font-medium"
                 >
-                  <option value="serum">Serum</option>
-                  <option value="soap">Soap</option>
-                  <option value="hair">Hair Care</option>
-                  <option value="gifts">Gifts & Packets</option>
+                  {categories.map((cat) => (
+                    <option key={cat.id} value={cat.slug}>
+                      {cat.name}
+                    </option>
+                  ))}
                 </select>
+                <div className="flex gap-1.5">
+                  <input
+                    type="text"
+                    placeholder="Add category..."
+                    value={newCategoryName}
+                    onChange={(e) => setNewCategoryName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleAddCategory();
+                      }
+                    }}
+                    className="flex-1 bg-[#FAF8F5] border border-neutral-200 px-2.5 py-1.5 rounded-lg text-[11px] focus:outline-none focus:ring-1 focus:ring-[#788F76]"
+                  />
+                  <button
+                    type="button"
+                    disabled={categoryBusy || !newCategoryName.trim()}
+                    onClick={handleAddCategory}
+                    className="bg-neutral-800 text-white hover:bg-neutral-700 disabled:bg-neutral-300 px-3 py-1.5 rounded-lg text-[11px] font-semibold cursor-pointer"
+                  >
+                    Add
+                  </button>
+                </div>
+              </div>
+
+              {/* Status & Featured */}
+              <div className="col-span-2 md:col-span-1 space-y-3">
+                <div>
+                  <label className="block text-[10px] font-bold uppercase tracking-wider text-neutral-500 mb-1 font-mono">Status *</label>
+                  <select
+                    id="product-status-select"
+                    value={prodStatus}
+                    onChange={(e) => setProdStatus(e.target.value === 'draft' ? 'draft' : 'active')}
+                    className="w-full bg-[#FAF8F5] border border-neutral-200 px-3 py-2.5 rounded-xl focus:outline-none focus:ring-1 focus:ring-[#788F76] text-neutral-800 font-medium"
+                  >
+                    <option value="active">Active (Visible on storefront)</option>
+                    <option value="draft">Draft (Admin only)</option>
+                  </select>
+                </div>
+
+                <label className="flex items-center gap-2.5 bg-[#FAF8F5] border border-neutral-200 px-3 py-2.5 rounded-xl cursor-pointer select-none">
+                  <input
+                    id="product-featured-checkbox"
+                    type="checkbox"
+                    checked={prodIsFeatured}
+                    onChange={(e) => setProdIsFeatured(e.target.checked)}
+                    className="w-4 h-4 accent-[#788F76] rounded cursor-pointer"
+                  />
+                  <span className="text-xs font-semibold text-neutral-700">Featured on homepage</span>
+                </label>
               </div>
 
               {/* Stock */}
@@ -544,8 +845,9 @@ export default function AdminDashboardView({ token, currentUser, onProductsUpdat
                   type="number"
                   required
                   min={0}
+                  step={1}
                   value={prodStock}
-                  onChange={(e) => setProdStock(parseInt(e.target.value, 10))}
+                  onChange={(e) => setProdStock(e.target.value)}
                   className="w-full bg-[#FAF8F5] border border-neutral-200 px-3 py-2.5 rounded-xl focus:outline-none focus:ring-1 focus:ring-[#788F76] text-neutral-800 font-mono"
                 />
               </div>
@@ -557,35 +859,85 @@ export default function AdminDashboardView({ token, currentUser, onProductsUpdat
                   type="number"
                   required
                   min={1}
+                  step="any"
                   value={prodPrice}
-                  onChange={(e) => setProdPrice(parseFloat(e.target.value))}
+                  onChange={(e) => setProdPrice(e.target.value)}
                   className="w-full bg-[#FAF8F5] border border-neutral-200 px-3 py-2.5 rounded-xl focus:outline-none focus:ring-1 focus:ring-[#788F76] text-neutral-800 font-mono font-bold"
                 />
               </div>
 
               {/* Original Price */}
-              <div>
+              <div className="col-span-2">
                 <label className="block text-[10px] font-bold uppercase tracking-wider text-neutral-500 mb-1 font-mono">Original Price (For showing discount)</label>
                 <input
                   type="number"
                   min={0}
+                  step="any"
                   value={prodOriginalPrice}
-                  onChange={(e) => setProdOriginalPrice(parseFloat(e.target.value))}
+                  onChange={(e) => setProdOriginalPrice(e.target.value)}
                   className="w-full bg-[#FAF8F5] border border-neutral-200 px-3 py-2.5 rounded-xl focus:outline-none focus:ring-1 focus:ring-[#788F76] text-neutral-800 font-mono"
                 />
               </div>
 
-              {/* Image Path */}
-              <div className="col-span-2">
-                <label className="block text-[10px] font-bold uppercase tracking-wider text-neutral-500 mb-1 font-mono">Product Image URL / Relative Path *</label>
-                <input
-                  type="text"
-                  required
-                  placeholder="/images/hydra_glow_serum_1782659375871.jpg"
-                  value={prodImage}
-                  onChange={(e) => setProdImage(e.target.value)}
-                  className="w-full bg-[#FAF8F5] border border-neutral-200 px-3 py-2.5 rounded-xl focus:outline-none focus:ring-1 focus:ring-[#788F76] text-neutral-800 font-mono"
-                />
+              {/* Image Upload + URL Input + Live Thumbnail Preview */}
+              <div className="col-span-2 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <label className="block text-[10px] font-bold uppercase tracking-wider text-neutral-500 font-mono">
+                    Product Image URL / Upload *
+                  </label>
+                  <button
+                    id="upload-image-btn"
+                    type="button"
+                    disabled={uploadingImage}
+                    onClick={() => fileInputRef.current?.click()}
+                    className="bg-[#788F76]/10 text-[#788F76] hover:bg-[#788F76] hover:text-white disabled:opacity-50 px-3 py-1.5 rounded-lg text-[11px] font-bold flex items-center gap-1.5 cursor-pointer transition-colors"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>{uploadingImage ? 'Uploading...' : 'Upload Image'}</span>
+                  </button>
+                  <input
+                    ref={fileInputRef}
+                    id="product-image-file-input"
+                    type="file"
+                    accept="image/*"
+                    onChange={handleImageFileSelected}
+                    className="hidden"
+                  />
+                </div>
+
+                <div className="flex items-center gap-3">
+                  <div className="w-16 h-16 rounded-xl overflow-hidden bg-neutral-100 border border-neutral-200 shrink-0 flex items-center justify-center">
+                    {previewSrc ? (
+                      <img
+                        src={previewSrc}
+                        alt="Product preview"
+                        className="w-full h-full object-cover"
+                        referrerPolicy="no-referrer"
+                      />
+                    ) : (
+                      <span className="text-[10px] text-neutral-400">No img</span>
+                    )}
+                  </div>
+                  <input
+                    type="text"
+                    required
+                    placeholder="/images/hydra_glow_serum_1782659375871.jpg or https://..."
+                    value={prodImage}
+                    onChange={(e) => {
+                      setProdImage(e.target.value);
+                      setPreviewSrc(e.target.value);
+                      setUploadError('');
+                    }}
+                    className="flex-1 bg-[#FAF8F5] border border-neutral-200 px-3 py-2.5 rounded-xl focus:outline-none focus:ring-1 focus:ring-[#788F76] text-neutral-800 font-mono"
+                  />
+                </div>
+
+                {uploadError && (
+                  <p className="text-[11px] text-red-600 font-medium">⚠️ {uploadError}</p>
+                )}
+                <p className="text-[10px] text-neutral-400 font-mono">
+                  Supports JPG, PNG, WebP up to 2MB, or paste an image URL.
+                </p>
               </div>
 
               {/* Skin Type */}
@@ -614,10 +966,9 @@ export default function AdminDashboardView({ token, currentUser, onProductsUpdat
 
               {/* Product Details (Bullet points) */}
               <div className="col-span-2">
-                <label className="block text-[10px] font-bold uppercase tracking-wider text-neutral-500 mb-1 font-mono">Core Bullet Details (One item per line) *</label>
+                <label className="block text-[10px] font-bold uppercase tracking-wider text-neutral-500 mb-1 font-mono">Core Bullet Details (One item per line)</label>
                 <textarea
                   rows={3}
-                  required
                   placeholder="Fades acne scars&#10;Repairs skin lipid barrier&#10;Gives 24-hour hydration"
                   value={prodDetails}
                   onChange={(e) => setProdDetails(e.target.value)}
@@ -651,7 +1002,7 @@ export default function AdminDashboardView({ token, currentUser, onProductsUpdat
 
               {/* Badge */}
               <div className="col-span-2">
-                <label className="block text-[10px] font-bold uppercase tracking-wider text-neutral-500 mb-1 font-mono font-mono">Aesthetic Badge (e.g. Best Seller, Pure Glow)</label>
+                <label className="block text-[10px] font-bold uppercase tracking-wider text-neutral-500 mb-1 font-mono">Aesthetic Badge (e.g. Best Seller, Pure Glow)</label>
                 <input
                   type="text"
                   placeholder="e.g. Best Seller"
@@ -674,13 +1025,13 @@ export default function AdminDashboardView({ token, currentUser, onProductsUpdat
                 <button
                   id="submit-prod-save-btn"
                   type="submit"
-                  className="bg-[#788F76] text-white hover:bg-[#5E725C] px-6 py-2.5 rounded-xl font-bold flex items-center gap-1.5 cursor-pointer shadow-md transition-colors"
+                  disabled={savingProduct || uploadingImage}
+                  className="bg-[#788F76] text-white hover:bg-[#5E725C] disabled:bg-neutral-300 px-6 py-2.5 rounded-xl font-bold flex items-center gap-1.5 cursor-pointer shadow-md transition-colors"
                 >
                   <Save className="w-4 h-4" />
-                  <span>Preserve Catalog State</span>
+                  <span>{savingProduct ? 'Saving...' : 'Preserve Catalog State'}</span>
                 </button>
               </div>
-
             </form>
           </div>
         </div>

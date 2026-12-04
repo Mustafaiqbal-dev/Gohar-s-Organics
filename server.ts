@@ -6,15 +6,20 @@ import crypto from 'crypto';
 import cors from 'cors';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
+import multer from 'multer';
 import { createServer as createViteServer } from 'vite';
 import { DBService } from './src/db/dbService';
 import { EmailService } from './src/utils/emailService';
 import { computePriceBreakdown } from './src/utils/coupons';
 import { Product, Order, CartItem } from './src/types';
 
-const app = express();
+export const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 const DEFAULT_ORIGIN = 'http://localhost:3000';
+
+function getUploadsDir(): string {
+  return process.env.UPLOADS_DIR || path.join(process.cwd(), 'public', 'uploads');
+}
 
 // ---------------------------------------------------------
 // JWT SECRET RESOLUTION
@@ -56,6 +61,11 @@ app.set('trust proxy', 1);
 app.use(express.json({ limit: '1mb' }));
 app.use(cors());
 
+// Serve uploaded product images in both development and production
+const uploadsDir = getUploadsDir();
+fs.mkdirSync(uploadsDir, { recursive: true });
+app.use('/uploads', express.static(uploadsDir));
+
 // Minimal security headers (no framing rules: the app is previewed inside an iframe in dev)
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -64,12 +74,17 @@ app.use((req, res, next) => {
   next();
 });
 
-// Simple in-memory rate limiter (single-process; good enough without extra deps)
+// Simple in-memory rate limiter (single-process; prunes stale buckets periodically)
 const rateLimitBuckets = new Map<string, { count: number; resetAt: number }>();
-function rateLimit(windowMs: number, max: number) {
+function rateLimit(windowMs: number, max: number, scope: string) {
   return (req: express.Request, res: express.Response, next: express.NextFunction) => {
     const now = Date.now();
-    const key = `${req.ip}`;
+    if (rateLimitBuckets.size > 1000) {
+      for (const [k, v] of rateLimitBuckets) {
+        if (v.resetAt < now) rateLimitBuckets.delete(k);
+      }
+    }
+    const key = `${scope}:${req.ip}`;
     const bucket = rateLimitBuckets.get(key);
 
     if (!bucket || bucket.resetAt < now) {
@@ -87,8 +102,11 @@ function rateLimit(windowMs: number, max: number) {
     next();
   };
 }
-const authLimiter = rateLimit(10 * 60 * 1000, 20);
-const signupLimiter = rateLimit(60 * 60 * 1000, 10);
+const authLimiter = rateLimit(10 * 60 * 1000, 20, 'auth');
+const signupLimiter = rateLimit(60 * 60 * 1000, 10, 'signup');
+const trackingLimiter = rateLimit(10 * 60 * 1000, 10, 'tracking');
+const orderLimiter = rateLimit(15 * 60 * 1000, 30, 'orders');
+const reviewLimiter = rateLimit(15 * 60 * 1000, 20, 'reviews');
 
 // ---------------------------------------------------------
 // AUTHENTICATION MIDDLEWARES
@@ -131,7 +149,14 @@ const requireAdmin = (req: AuthenticatedRequest, res: express.Response, next: ex
   });
 };
 
-const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const EMAIL_PATTERN = /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$/;
+
+function normalizeSingleEmail(value: unknown): string | null {
+  const email = String(value ?? '').trim();
+  if (email.length > 254 || email.split('@').length !== 2) return null;
+  if (!EMAIL_PATTERN.test(email)) return null;
+  return email.toLowerCase();
+}
 
 // ---------------------------------------------------------
 // OAUTH HELPERS
@@ -177,14 +202,25 @@ function escapeHtml(value: unknown): string {
   }[char] as string));
 }
 
+function serializeForInlineScript(value: unknown): string {
+  return JSON.stringify(value)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
 function sendOAuthPage(res: express.Response, origin: string, payload: Record<string, unknown>, message: string) {
+  const nonce = crypto.randomBytes(16).toString('base64');
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader('Content-Security-Policy', `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'`);
   res.send(`<!doctype html>
 <html>
   <body>
-    <script>
-      const payload = ${JSON.stringify(payload)};
-      const targetOrigin = ${JSON.stringify(origin)};
+    <script nonce="${nonce}">
+      const payload = ${serializeForInlineScript(payload)};
+      const targetOrigin = ${serializeForInlineScript(origin)};
       if (window.opener) {
         try { window.opener.postMessage(payload, targetOrigin); } catch (e) {}
         window.close();
@@ -212,7 +248,7 @@ app.post('/api/auth/signup', signupLimiter, async (req, res) => {
       return;
     }
 
-    if (!EMAIL_PATTERN.test(String(email).trim())) {
+    if (!normalizeSingleEmail(email)) {
       res.status(400).json({ error: 'Please provide a valid email address.' });
       return;
     }
@@ -232,7 +268,7 @@ app.post('/api/auth/signup', signupLimiter, async (req, res) => {
 
     const user = await DBService.createUser({
       name: String(name).trim(),
-      email,
+      email: normalizeSingleEmail(email)!,
       passwordHash,
       role: 'customer',
       phone: phone || '',
@@ -504,10 +540,267 @@ app.get('/api/auth/me', authenticateToken, async (req: AuthenticatedRequest, res
   }
 });
 
-// 2. PRODUCTS ENDPOINTS
+// ---------------------------------------------------------
+// IMAGE UPLOAD (MULTER) & VALIDATION HELPERS
+// ---------------------------------------------------------
+const ALLOWED_IMAGE_MIME: Record<string, string> = {
+  'image/jpeg': '.jpg',
+  'image/png': '.png',
+  'image/webp': '.webp'
+};
+
+const imageUpload = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => {
+      const dir = getUploadsDir();
+      fs.mkdirSync(dir, { recursive: true });
+      cb(null, dir);
+    },
+    filename: (_req, file, cb) => {
+      const ext = ALLOWED_IMAGE_MIME[file.mimetype] || '.jpg';
+      const rand = crypto.randomBytes(6).toString('hex');
+      cb(null, `${Date.now()}-${rand}${ext}`);
+    }
+  }),
+  limits: { fileSize: 2 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    if (!ALLOWED_IMAGE_MIME[file.mimetype]) {
+      cb(new Error('Only JPG, PNG, and WebP images are allowed.'));
+      return;
+    }
+    cb(null, true);
+  }
+});
+
+function isSafeImagePath(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('/')) return !trimmed.startsWith('//');
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function getOptionalUserFromReq(req: express.Request): { userId?: string; email?: string; role?: string } | null {
+  const authHeader = req.headers['authorization'];
+  const token = authHeader && authHeader.split(' ')[1];
+  if (!token) return null;
+  try {
+    const decoded: any = jwt.verify(token, JWT_SECRET);
+    return {
+      userId: typeof decoded?.userId === 'string' ? decoded.userId : undefined,
+      email: typeof decoded?.email === 'string' ? decoded.email : undefined,
+      role: typeof decoded?.role === 'string' ? decoded.role : undefined
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function validateProductPayload(
+  raw: Record<string, any>,
+  isCreate: boolean
+): Promise<{ data?: Partial<Product>; errors?: Record<string, string> }> {
+  const errors: Record<string, string> = {};
+  const data: Partial<Product> = {};
+
+  if (isCreate || raw.name !== undefined) {
+    const name = typeof raw.name === 'string' ? raw.name.trim() : '';
+    if (!name || name.length < 3) {
+      errors.name = 'Product name is required and must be at least 3 characters.';
+    } else if (name.length > 120) {
+      errors.name = 'Product name must be 120 characters or fewer.';
+    } else {
+      data.name = name;
+    }
+  }
+
+  if (isCreate || raw.price !== undefined) {
+    const rawPrice = raw.price;
+    const price = rawPrice === '' || rawPrice === null || typeof rawPrice === 'boolean' ? NaN : Number(rawPrice);
+    if (!Number.isFinite(price) || price <= 0) {
+      errors.price = 'Price must be a number greater than 0.';
+    } else {
+      data.price = price;
+    }
+  }
+
+  if (isCreate || raw.stock !== undefined) {
+    if (raw.stock === undefined && isCreate) {
+      data.stock = 0;
+    } else {
+      const rawStock = raw.stock;
+      const stockStr = rawStock === null || rawStock === undefined ? '' : String(rawStock).trim();
+      const stock = stockStr === '' || typeof rawStock === 'boolean' ? NaN : Number(stockStr);
+      if (!Number.isInteger(stock) || stock < 0) {
+        errors.stock = 'Stock must be a whole integer of 0 or greater.';
+      } else {
+        data.stock = stock;
+      }
+    }
+  }
+
+  if (isCreate || raw.category !== undefined) {
+    const catValue = typeof raw.category === 'string' ? raw.category.trim() : '';
+    if (!catValue) {
+      errors.category = 'Category is required.';
+    } else {
+      const matched = await DBService.findCategoryBySlugOrName(catValue);
+      if (!matched) {
+        errors.category = 'Category must be one of the allowed store categories.';
+      } else {
+        data.category = matched.slug;
+      }
+    }
+  }
+
+  if (isCreate || raw.image !== undefined) {
+    const image = typeof raw.image === 'string' ? raw.image.trim() : '';
+    if (!image || !isSafeImagePath(image)) {
+      errors.image = 'A valid image path or http(s) URL is required.';
+    } else {
+      data.image = image;
+    }
+  }
+
+  if (isCreate || raw.description !== undefined) {
+    const description = typeof raw.description === 'string' ? raw.description.trim() : '';
+    if (!description) {
+      errors.description = 'Description is required.';
+    } else if (description.length > 2000) {
+      errors.description = 'Description must be 2000 characters or fewer.';
+    } else {
+      data.description = description;
+    }
+  }
+
+  if (isCreate || raw.status !== undefined) {
+    if (raw.status === undefined && isCreate) {
+      data.status = 'active';
+    } else if (raw.status === 'active' || raw.status === 'draft') {
+      data.status = raw.status;
+    } else {
+      errors.status = 'Status must be either "active" or "draft".';
+    }
+  }
+
+  if (isCreate || raw.isFeatured !== undefined) {
+    data.isFeatured = Boolean(raw.isFeatured);
+  }
+
+  if (raw.originalPrice !== undefined) {
+    if (raw.originalPrice === null || raw.originalPrice === '' || Number(raw.originalPrice) === 0) {
+      data.originalPrice = undefined;
+    } else {
+      const orig = Number(raw.originalPrice);
+      if (!Number.isFinite(orig) || orig <= 0) {
+        errors.originalPrice = 'Original price must be a positive number.';
+      } else {
+        data.originalPrice = orig;
+      }
+    }
+  }
+
+  if (raw.tagline !== undefined) data.tagline = typeof raw.tagline === 'string' ? raw.tagline.trim() || undefined : undefined;
+  if (raw.skinType !== undefined) data.skinType = typeof raw.skinType === 'string' ? raw.skinType.trim() || undefined : undefined;
+  if (raw.concern !== undefined) data.concern = typeof raw.concern === 'string' ? raw.concern.trim() || undefined : undefined;
+  if (raw.usage !== undefined) data.usage = typeof raw.usage === 'string' ? raw.usage.trim() : '';
+  if (raw.ingredients !== undefined) data.ingredients = typeof raw.ingredients === 'string' ? raw.ingredients.trim() : '';
+  if (raw.badge !== undefined) data.badge = typeof raw.badge === 'string' ? raw.badge.trim() || undefined : undefined;
+
+  if (raw.details !== undefined) {
+    if (!Array.isArray(raw.details)) {
+      errors.details = 'Details must be an array of strings.';
+    } else {
+      data.details = raw.details
+        .map((item) => String(item ?? '').trim())
+        .filter((item) => item.length > 0)
+        .slice(0, 30);
+    }
+  } else if (isCreate) {
+    data.details = [];
+  }
+
+  if (Object.keys(errors).length > 0) {
+    return { errors };
+  }
+  return { data };
+}
+
+// 2. IMAGE UPLOAD & CATEGORIES ENDPOINTS
+app.post('/api/upload-image', requireAdmin, (req, res) => {
+  imageUpload.single('image')(req, res, (err: any) => {
+    if (err) {
+      if (err.code === 'LIMIT_FILE_SIZE') {
+        res.status(400).json({ error: 'Image must be 2MB or smaller.' });
+        return;
+      }
+      res.status(400).json({ error: err.message || 'Invalid image upload.' });
+      return;
+    }
+    if (!req.file) {
+      res.status(400).json({ error: 'Please select a JPG, PNG, or WebP image file.' });
+      return;
+    }
+    res.status(201).json({ imageUrl: `/uploads/${req.file.filename}` });
+  });
+});
+
+app.get('/api/categories', async (_req, res) => {
+  try {
+    const categories = await DBService.getCategories();
+    res.json(categories);
+  } catch (err) {
+    res.status(500).json({ error: 'An error occurred retrieving categories.' });
+  }
+});
+
+app.post('/api/categories', requireAdmin, async (req, res) => {
+  try {
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    if (!name || name.length < 2 || name.length > 60) {
+      res.status(400).json({ error: 'Category name must be between 2 and 60 characters.' });
+      return;
+    }
+    const result = await DBService.createCategory(name);
+    if (result.error || !result.category) {
+      res.status(400).json({ error: result.error || 'Could not create category.' });
+      return;
+    }
+    res.status(201).json(result.category);
+  } catch (err) {
+    res.status(500).json({ error: 'An error occurred creating the category.' });
+  }
+});
+
+app.delete('/api/categories/:id', requireAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const result = await DBService.deleteCategory(id);
+    if (!result.deleted) {
+      if (result.reason === 'in_use') {
+        res.status(409).json({ error: 'Cannot delete this category because products are using it.' });
+        return;
+      }
+      res.status(404).json({ error: 'Category not found.' });
+      return;
+    }
+    res.json({ message: 'Category deleted successfully.' });
+  } catch (err) {
+    res.status(500).json({ error: 'An error occurred deleting the category.' });
+  }
+});
+
+// 3. PRODUCTS ENDPOINTS
 app.get('/api/products', async (req, res) => {
   try {
-    const products = await DBService.getProducts();
+    const wantsDrafts = req.query.includeDrafts === 'true';
+    const user = wantsDrafts ? getOptionalUserFromReq(req) : null;
+    const includeDrafts = Boolean(wantsDrafts && user?.role === 'admin');
+    const products = await DBService.getProducts(includeDrafts);
     res.json(products);
   } catch (err) {
     res.status(500).json({ error: 'An error occurred retrieving products.' });
@@ -517,26 +810,35 @@ app.get('/api/products', async (req, res) => {
 // Add a product (Admin only)
 app.post('/api/products', requireAdmin, async (req, res) => {
   try {
-    const productData: Product = req.body || {};
-    const price = Number(productData.price);
-    const stock = Number(productData.stock ?? 0);
-
-    if (!productData.id || !productData.name || !productData.description || !Number.isFinite(price) || price <= 0) {
-      res.status(400).json({ error: 'Product ID, Name, a positive Price, and Description are required.' });
+    const raw = (req.body && typeof req.body === 'object') ? req.body : {};
+    const { data, errors } = await validateProductPayload(raw, true);
+    if (errors || !data) {
+      const firstError = errors ? Object.values(errors)[0] : 'Invalid product payload.';
+      res.status(400).json({ error: firstError, errors });
       return;
     }
 
-    const existing = await DBService.getProductById(productData.id);
-    if (existing) {
-      res.status(400).json({ error: 'A product with this Reference ID already exists.' });
-      return;
-    }
-
+    const generatedId = await DBService.generateUniqueProductId(data.name!);
     const savedProduct = await DBService.createProduct({
-      ...productData,
-      id: String(productData.id).trim().toLowerCase(),
-      price,
-      stock: Number.isFinite(stock) ? Math.max(0, Math.floor(stock)) : 0
+      id: generatedId,
+      name: data.name!,
+      tagline: data.tagline,
+      description: data.description!,
+      category: data.category!,
+      status: data.status || 'active',
+      price: data.price!,
+      originalPrice: data.originalPrice,
+      image: data.image!,
+      rating: 5,
+      reviewsCount: 0,
+      isFeatured: Boolean(data.isFeatured),
+      skinType: data.skinType,
+      concern: data.concern,
+      details: data.details || [],
+      usage: data.usage || '',
+      ingredients: data.ingredients || '',
+      stock: data.stock ?? 0,
+      badge: data.badge
     });
     res.status(201).json(savedProduct);
   } catch (err) {
@@ -548,27 +850,24 @@ app.post('/api/products', requireAdmin, async (req, res) => {
 app.put('/api/products/:id', requireAdmin, async (req, res) => {
   try {
     const { id } = req.params;
-    const updateData: Partial<Product> = req.body || {};
+    const raw = (req.body && typeof req.body === 'object') ? req.body : {};
 
-    if (updateData.price !== undefined) {
-      const price = Number(updateData.price);
-      if (!Number.isFinite(price) || price <= 0) {
-        res.status(400).json({ error: 'Price must be a positive number.' });
-        return;
-      }
-      updateData.price = price;
+    if (raw.id !== undefined && String(raw.id).trim() !== '' && String(raw.id).trim() !== id) {
+      res.status(400).json({
+        error: 'Product ID cannot be changed.',
+        errors: { id: 'Product ID is read-only and cannot be changed.' }
+      });
+      return;
     }
 
-    if (updateData.stock !== undefined) {
-      const stock = Number(updateData.stock);
-      if (!Number.isFinite(stock) || stock < 0) {
-        res.status(400).json({ error: 'Stock must be zero or greater.' });
-        return;
-      }
-      updateData.stock = Math.floor(stock);
+    const { data, errors } = await validateProductPayload(raw, false);
+    if (errors || !data) {
+      const firstError = errors ? Object.values(errors)[0] : 'Invalid product update payload.';
+      res.status(400).json({ error: firstError, errors });
+      return;
     }
 
-    const updated = await DBService.updateProduct(id, updateData);
+    const updated = await DBService.updateProduct(id, data);
     if (!updated) {
       res.status(404).json({ error: 'Product not found.' });
       return;
@@ -595,11 +894,84 @@ app.delete('/api/products/:id', requireAdmin, async (req, res) => {
   }
 });
 
-// 3. ORDERS ENDPOINTS
-// Create a new order (guests + logged-in users). Prices, totals and stock are computed server-side.
-app.post('/api/orders', async (req: AuthenticatedRequest, res) => {
+// 4. REVIEWS ENDPOINTS
+app.get('/api/reviews', async (req, res) => {
   try {
-    const { name, email, phone, address, city, items, discountCode } = req.body || {};
+    const productId = typeof req.query.productId === 'string' ? req.query.productId.trim() : undefined;
+    const reviews = await DBService.getReviews(productId || undefined);
+    res.json(reviews);
+  } catch (err) {
+    res.status(500).json({ error: 'An error occurred retrieving reviews.' });
+  }
+});
+
+app.get('/api/products/:id/reviews', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const product = await DBService.getProductById(id);
+    if (!product) {
+      res.status(404).json({ error: 'Product not found.' });
+      return;
+    }
+    const reviews = await DBService.getReviews(id);
+    res.json(reviews);
+  } catch (err) {
+    res.status(500).json({ error: 'An error occurred retrieving product reviews.' });
+  }
+});
+
+app.post('/api/products/:id/reviews', reviewLimiter, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const product = await DBService.getProductById(id);
+    if (!product) {
+      res.status(404).json({ error: 'Product not found.' });
+      return;
+    }
+
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+    const rating = Number(req.body?.rating);
+
+    if (!name || name.length < 2 || name.length > 80) {
+      res.status(400).json({ error: 'Reviewer name must be between 2 and 80 characters.' });
+      return;
+    }
+    if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+      res.status(400).json({ error: 'Rating must be an integer between 1 and 5.' });
+      return;
+    }
+    if (!text || text.length < 3 || text.length > 1500) {
+      res.status(400).json({ error: 'Review text must be between 3 and 1500 characters.' });
+      return;
+    }
+
+    const user = getOptionalUserFromReq(req);
+    const verified = user
+      ? await DBService.hasDeliveredOrderForProduct(product.id, user.userId, user.email)
+      : false;
+
+    const saved = await DBService.createReview({
+      productId: product.id,
+      productName: product.name,
+      userId: user?.userId,
+      name,
+      rating,
+      text,
+      verified
+    });
+
+    res.status(201).json(saved);
+  } catch (err) {
+    res.status(500).json({ error: 'An error occurred saving the review.' });
+  }
+});
+
+// 5. ORDERS ENDPOINTS
+// Create a new order (guests + logged-in users). Prices, totals and stock are computed server-side.
+app.post('/api/orders', orderLimiter, async (req: AuthenticatedRequest, res) => {
+  try {
+    const { name, email, phone, address, city, items, discountCode, idempotencyKey } = req.body || {};
 
     if (!name || !phone || !address || !city || !Array.isArray(items) || items.length === 0) {
       res.status(400).json({ error: 'Complete order information (Recipient, Phone, Address, City, Items) is required.' });
@@ -611,13 +983,24 @@ app.post('/api/orders', async (req: AuthenticatedRequest, res) => {
       return;
     }
 
-    if (email && !EMAIL_PATTERN.test(String(email).trim())) {
+    if (typeof idempotencyKey !== 'string' || !/^[A-Za-z0-9_-]{16,100}$/.test(idempotencyKey)) {
+      res.status(400).json({ error: 'A valid checkout idempotency key is required.' });
+      return;
+    }
+
+    const existingOrder = await DBService.findOrderByIdempotencyKey(idempotencyKey);
+    if (existingOrder) {
+      res.status(200).json(existingOrder);
+      return;
+    }
+
+    if (email && !normalizeSingleEmail(email)) {
       res.status(400).json({ error: 'Please provide a valid email address.' });
       return;
     }
 
-    // Rebuild the cart from trusted catalog data; never trust client prices or totals.
-    const normalizedItems: CartItem[] = [];
+    // Merge duplicate product lines before checking stock and building order items.
+    const mergedQuantities = new Map<string, number>();
     for (const rawItem of items) {
       const productId = rawItem?.product?.id ?? rawItem?.id;
       const quantity = Math.floor(Number(rawItem?.quantity));
@@ -627,8 +1010,20 @@ app.post('/api/orders', async (req: AuthenticatedRequest, res) => {
         return;
       }
 
-      const product = await DBService.getProductById(String(productId));
-      if (!product) {
+      const key = String(productId);
+      const nextQty = (mergedQuantities.get(key) || 0) + quantity;
+      if (nextQty > 100) {
+        res.status(400).json({ error: 'Quantity per product cannot exceed 100.' });
+        return;
+      }
+      mergedQuantities.set(key, nextQty);
+    }
+
+    // Rebuild the cart from trusted catalog data; never trust client prices or totals.
+    const normalizedItems: CartItem[] = [];
+    for (const [productId, quantity] of mergedQuantities.entries()) {
+      const product = await DBService.getProductById(productId);
+      if (!product || product.status === 'draft') {
         res.status(400).json({ error: `Product "${productId}" is no longer available.` });
         return;
       }
@@ -671,8 +1066,10 @@ app.post('/api/orders', async (req: AuthenticatedRequest, res) => {
 
     const orderData: Order = {
       id: await DBService.generateOrderId(),
+      trackingCode: await DBService.generateTrackingCode(),
+      lastUpdatedAt: new Date().toISOString(),
       name: String(name).trim(),
-      email: email ? String(email).trim() : '',
+      email: email ? normalizeSingleEmail(email)! : '',
       phone: String(phone).trim(),
       address: String(address).trim(),
       city: String(city).trim(),
@@ -686,7 +1083,7 @@ app.post('/api/orders', async (req: AuthenticatedRequest, res) => {
 
     let createdOrder: Order;
     try {
-      createdOrder = await DBService.createOrder(orderData, loggedUserId);
+      createdOrder = await DBService.createOrder(orderData, loggedUserId, idempotencyKey);
     } catch (err) {
       // Restore stock if the order could not be persisted.
       for (const reservation of reserved) {
@@ -757,26 +1154,95 @@ app.put('/api/orders/:id/status', requireAdmin, async (req, res) => {
   }
 });
 
-// Track order by Reference ID (public)
-app.get('/api/orders/track/:id', async (req, res) => {
+// Public tracking uses an unguessable code and returns only non-sensitive shipment details.
+app.get('/api/orders/track/:trackingCode', trackingLimiter, async (req, res) => {
   try {
-    const { id } = req.params;
-    const order = await DBService.getOrderById(id);
+    const trackingCode = req.params.trackingCode.trim().toUpperCase();
+    const order = await DBService.getOrderByTrackingCode(trackingCode);
     if (!order) {
-      res.status(404).json({ error: 'Shipment with this Reference ID could not be found.' });
+      res.status(404).json({ error: 'Tracking code not found.' });
       return;
     }
+
+    const parsedUpdateDate = new Date(String(order.lastUpdatedAt || order.date));
+    const lastUpdateDate = Number.isNaN(parsedUpdateDate.getTime())
+      ? String(order.date || '')
+      : parsedUpdateDate.toISOString().slice(0, 10);
+    const cityRegion = String(order.city || '').split(/[,-]/, 1)[0].trim();
+    const itemCount = order.items.reduce((total, item) => total + Math.max(0, Math.floor(Number(item.quantity) || 0)), 0);
+    const estimatedDeliveryWindow = order.status === 'delivered'
+      ? 'Delivered'
+      : order.status === 'shipped'
+        ? '1-3 business days'
+        : '2-4 business days';
+
     res.json({
-      id: order.id,
-      name: order.name,
-      city: order.city,
-      status: order.status,
-      date: order.date,
-      total: order.total
+      trackingCode: order.trackingCode,
+      orderStatus: order.status,
+      estimatedDeliveryWindow,
+      lastUpdateDate,
+      city: cityRegion,
+      itemCount
     });
   } catch (err) {
     res.status(500).json({ error: 'An error occurred tracking shipment.' });
   }
+});
+
+app.post('/api/newsletter', rateLimit(15 * 60 * 1000, 20, 'newsletter'), async (req, res) => {
+  const email = normalizeSingleEmail(req.body?.email);
+  if (!email) {
+    res.status(400).json({ error: 'Please provide a valid email address.' });
+    return;
+  }
+  try {
+    const result = await DBService.subscribeNewsletter(email);
+    res.status(result.created ? 201 : 200).json({
+      message: result.created ? 'Subscription saved successfully.' : 'This email is already subscribed.'
+    });
+  } catch (err) {
+    res.status(500).json({ error: 'Could not save the subscription. Please try again.' });
+  }
+});
+
+app.post('/api/contact', rateLimit(15 * 60 * 1000, 20, 'contact'), async (req, res) => {
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+  const email = normalizeSingleEmail(req.body?.email);
+  const phone = typeof req.body?.phone === 'string' ? req.body.phone.trim() : '';
+  const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+
+  if (name.length < 2 || name.length > 80) {
+    res.status(400).json({ error: 'Name must be between 2 and 80 characters.' });
+    return;
+  }
+  if (!email) {
+    res.status(400).json({ error: 'Please provide a valid email address.' });
+    return;
+  }
+  if (phone.length < 7 || phone.length > 30) {
+    res.status(400).json({ error: 'Phone number must be between 7 and 30 characters.' });
+    return;
+  }
+  if (message.length < 10 || message.length > 1500) {
+    res.status(400).json({ error: 'Message must be between 10 and 1500 characters.' });
+    return;
+  }
+
+  try {
+    await DBService.createContactMessage({ name, email, phone, message });
+    res.status(201).json({ message: 'Your message was received successfully.' });
+  } catch (err) {
+    res.status(500).json({ error: 'Could not save your message. Please try again.' });
+  }
+});
+
+// Lightweight health status; never expose connection strings or credentials.
+app.get('/api/health', (_req, res) => {
+  res.json({
+    status: 'ok',
+    db: DBService.getMode(),
+    env: process.env.NODE_ENV === 'production' ? 'production' : 'development'
+  });
 });
 
 // Unknown API routes must return JSON, not the SPA shell.
@@ -788,7 +1254,7 @@ app.use('/api', (req, res) => {
 // SERVER INITIALIZATION & VITE MIDDLEWARE SETUP
 // ---------------------------------------------------------
 
-async function startServer() {
+export async function startServer() {
   await DBService.init();
 
   if (process.env.NODE_ENV !== 'production') {
@@ -800,8 +1266,12 @@ async function startServer() {
   } else {
     const distPath = path.join(process.cwd(), 'dist');
     app.use(express.static(distPath));
-    app.get('*', (req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+    app.use((req, res, next) => {
+      if (req.method === 'GET' && !req.path.startsWith('/api/')) {
+        res.sendFile(path.join(distPath, 'index.html'));
+        return;
+      }
+      next();
     });
   }
 
@@ -821,4 +1291,9 @@ async function startServer() {
   });
 }
 
-startServer();
+if (!process.env.VITEST && process.env.NODE_ENV !== 'test') {
+  startServer().catch((err: any) => {
+    console.error(`[Startup] ${err?.message || 'Server failed to start.'}`);
+    process.exit(1);
+  });
+}
